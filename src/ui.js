@@ -1,6 +1,18 @@
+import { paintLettering } from "./paint_lettering.js";
 import "./style.css";
 import "./header-logo.css";
 import { bindThemeSelector } from "./theme.js";
+
+const eyeIcon = `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6">
+            <g class="eye-icon-open">
+              <path d="M2 12Q12 2 22 12Q12 22 2 12Z" stroke-linejoin="round"/>
+              <circle cx="12" cy="12" r="4.1"/>
+              <circle cx="12" cy="12" r="2.1" fill="currentColor" stroke="none"/>
+            </g>
+            <g class="eye-icon-closed" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M2 9Q12 18 22 9M5.5 11.7l-2 2.7m5.3-.8-1 3m4.2-2.1v3m3.2-3.9 1 3m2.3-4.9 2 2.7"/>
+            </g>
+          </svg>`;
 
 export function createUI() {
   document.querySelector("#app").innerHTML = `
@@ -13,6 +25,12 @@ export function createUI() {
         <span class="header-porsche-wordmark" aria-hidden="true"></span>
       </div>
       <span class="project-tag">INTERACTIVE STUDY · 01</span>
+      ${import.meta.env.DEV ? `
+        <button id="toggle-admin-tools" type="button" aria-label="Local admin controls"
+          aria-pressed="false" aria-controls="dev-panel toggle-camera-tools admin-theme-control" title="Toggle local admin controls">
+          ${eyeIcon}
+        </button>
+      ` : ""}
     </header>
 
     <div class="toolbar">
@@ -21,18 +39,19 @@ export function createUI() {
       </span>
 
       <div>
-        <label class="site-theme-control" for="site-theme">Theme
+        ${import.meta.env.DEV ? `
+        <label id="admin-theme-control" class="site-theme-control" for="site-theme" hidden><span class="toolbar-full-label">Theme</span>
           <select id="site-theme" aria-label="Site color theme">
             <option value="system">System</option>
             <option value="light">Light</option>
             <option value="dark">Dark</option>
           </select>
         </label>
-        <button id="toggle-viewer-overlays" type="button" aria-pressed="false">Hide viewer controls</button>
-        <button id="toggle-camera-tools" type="button" aria-expanded="false" aria-controls="dev-panel">Camera tools</button>
-        <button id="save-config">Save configuration</button>
+        ` : ""}
+        ${import.meta.env.DEV ? `<button id="toggle-camera-tools" type="button" hidden aria-expanded="false" aria-controls="dev-panel" aria-label="Camera tools"><span class="toolbar-full-label">Camera tools</span><span class="toolbar-short-label">Camera</span></button>` : ""}
+        <button id="save-config">Save Configuration</button>
         <button id="summary-toggle" class="primary">
-          Summary ↗
+          Summary <span class="toolbar-full-label" aria-hidden="true">↗</span>
         </button>
       </div>
     </div>
@@ -40,6 +59,10 @@ export function createUI() {
     <main class="layout">
       <section class="visual-column" aria-label="Vehicle preview">
         <div id="viewer">
+          <button id="toggle-viewer-overlays" type="button" aria-pressed="false"
+            aria-label="Hide viewer controls" title="Hide viewer controls (H)">
+            ${eyeIcon}
+          </button>
           <div id="status" role="status">Loading Porsche…</div>
 
           <div class="scene-tools" aria-label="Scene controls">
@@ -49,13 +72,13 @@ export function createUI() {
                   <legend>Background</legend>
                   <div class="background-options">
                     <button type="button" class="background-tile" data-background="studio" aria-pressed="true">
-                      <span class="background-art studio-art" aria-hidden="true"></span><span>Light studio</span>
+                      <span class="background-art studio-art" aria-hidden="true"></span><span>Light</span>
                     </button>
                     <button type="button" class="background-tile" data-background="dark" aria-pressed="false">
-                      <span class="background-art dark-art" aria-hidden="true"></span><span>Dark studio</span>
+                      <span class="background-art dark-art" aria-hidden="true"></span><span>Dark</span>
                     </button>
-                    <button type="button" class="background-tile" data-background="panorama" aria-pressed="false">
-                      <span class="background-art panorama-art" aria-hidden="true"></span><span>Panorama</span>
+                    <button type="button" class="background-tile" data-background="green-studio" aria-pressed="false">
+                      <span class="background-art dynamic-art" aria-hidden="true"></span><span>Dynamic</span>
                     </button>
                   </div>
                 </fieldset>
@@ -245,15 +268,17 @@ export function createUI() {
         <h1>911 Turbo S</h1>
         <p class="subtitle">A study in personal expression.</p>
 
-        <details open class="option-section">
+        <details open class="option-section paint-section">
           <summary>
             Exterior colors
-            <span id="paint-label">Original</span>
+            <span id="paint-label" class="paint-summary-label">Original White</span>
           </summary>
 
-          <p class="group-label">Essentials</p>
-          <div id="paint-swatches"></div>
-          <p id="paint-help" class="note">Loading paint material…</p>
+          <div class="paint-layout">
+            <p class="group-label">Essentials</p>
+            <div id="paint-swatches"></div>
+            <p id="paint-help" class="note">Loading paint material…</p>
+          </div>
         </details>
 
         <details class="option-section">
@@ -378,7 +403,7 @@ export function createUI() {
     selectionList(document.querySelector("#selection-list"));
     selectionList(document.querySelector("#dialog-selection"));
 
-    document.querySelector("#paint-label").textContent = state.paint;
+    document.querySelector("#paint-label").textContent = state.paint === "Original" ? "Original White" : state.paint;
     document.querySelector("#wheel-label").textContent = state.wheels;
     document.querySelector("#seat-label").textContent = state.seats;
 
@@ -399,10 +424,10 @@ export function createUI() {
     button.dataset.selection = "paint";
     button.dataset.value = name;
     button.disabled = true;
-    button.title = name;
-    button.setAttribute("aria-label", name);
-
-    button.innerHTML = '<span class="paint-chip" aria-hidden="true"></span>';
+    const label = name === "Original" ? "Original White" : name;
+    button.title = label;
+    button.setAttribute("aria-label", label);
+    button.innerHTML = paintLettering(label);
 
     button.onclick = () => {
       actions.paint(name === "Original" ? null : color);
@@ -551,6 +576,17 @@ export function createUI() {
     nextViews.disabled = viewStrip.scrollLeft >= viewStrip.scrollWidth - viewStrip.clientWidth - 1;
   };
   const scrollViews = (direction) => {
+    if (getComputedStyle(viewStrip).getPropertyValue("--view-gap").trim()) {
+      // Measure the rendered stride, including the gap and fractional widths.
+      const [first, second] = viewStrip.querySelectorAll(".view-button");
+      if (!second) return;
+      const stride = second.getBoundingClientRect().left - first.getBoundingClientRect().left;
+      if (stride <= 0) return;
+      const index = Math.round(viewStrip.scrollLeft / stride);
+      const end = viewStrip.scrollWidth - viewStrip.clientWidth;
+      viewStrip.scrollTo({ left: Math.max(0, Math.min(end, (index + direction) * stride)), behavior: "instant" });
+      return;
+    }
     viewStrip.scrollBy({
       left: direction * Math.max(120, viewStrip.clientWidth * 0.75),
       behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
@@ -817,46 +853,36 @@ export function createUI() {
   }
 
   if (import.meta.env.DEV) {
-    document.querySelector("#dev-panel").hidden = false;
+    const eye = document.querySelector("#toggle-admin-tools");
+    const devPanel = document.querySelector("#dev-panel");
+    const cameraToolsButton = document.querySelector("#toggle-camera-tools");
+    const themeControl = document.querySelector("#admin-theme-control");
+    const applyMode = (admin) => {
+      themeControl.hidden = !admin;
+      eye.setAttribute("aria-pressed", String(admin));
+      cameraToolsButton.hidden = !admin;
+      devPanel.hidden = !admin;
+      devPanel.open = admin;
+      cameraToolsButton.setAttribute("aria-expanded", String(admin));
+    };
+    eye.onclick = () => applyMode(eye.getAttribute("aria-pressed") !== "true");
+    cameraToolsButton.onclick = () => {
+      devPanel.open = !devPanel.open;
+      if (devPanel.open) devPanel.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    };
+    devPanel.addEventListener("toggle", () => {
+      cameraToolsButton.setAttribute("aria-expanded", String(devPanel.open));
+    });
+    applyMode(false);
   }
-
-  const devPanel = document.querySelector("#dev-panel");
-  const cameraToolsButton = document.querySelector("#toggle-camera-tools");
-  cameraToolsButton.hidden = !import.meta.env.DEV;
-  cameraToolsButton.onclick = () => {
-    const open = devPanel.hidden || !devPanel.open;
-    devPanel.hidden = false;
-    devPanel.open = open;
-    if (open) devPanel.scrollIntoView({ block: "nearest", behavior: "smooth" });
-  };
-  devPanel.addEventListener("toggle", () => {
-    cameraToolsButton.setAttribute("aria-expanded", String(devPanel.open));
-  });
 
   const overlaysButton = document.querySelector("#toggle-viewer-overlays");
-  let overlaysHidden = false;
-  const previousVisibility = new Map();
   function toggleViewerOverlays() {
-    overlaysHidden = !overlaysHidden;
-    const overlays = document.querySelectorAll("#viewer .scene-tools, #viewer #status, #viewer .reset");
-    overlays.forEach((element) => {
-      if (overlaysHidden) {
-        previousVisibility.set(element, {
-          value: element.style.getPropertyValue("visibility"),
-          priority: element.style.getPropertyPriority("visibility"),
-        });
-        element.style.setProperty("visibility", "hidden", "important");
-      } else {
-        const previous = previousVisibility.get(element);
-        if (previous?.value) element.style.setProperty("visibility", previous.value, previous.priority);
-        else element.style.removeProperty("visibility");
-      }
-    });
-    overlaysButton.textContent = overlaysHidden ? "Show viewer controls" : "Hide viewer controls";
-    overlaysButton.setAttribute("aria-pressed", String(overlaysHidden));
+    const hidden = viewerElement.classList.toggle("viewer-overlays-hidden");
+    overlaysButton.setAttribute("aria-pressed", String(hidden));
+    overlaysButton.title = hidden ? "Show viewer controls (H)" : "Hide viewer controls (H)";
   }
   overlaysButton.onclick = toggleViewerOverlays;
-  overlaysButton.title = "Hide or show overlays (H). Also works in fullscreen.";
   window.addEventListener("keydown", (event) => {
     const editing = event.target instanceof Element && event.target.closest("input, textarea, select, [contenteditable]");
     if (event.key.toLowerCase() !== "h" || event.repeat || event.ctrlKey || event.metaKey || event.altKey || editing) return;

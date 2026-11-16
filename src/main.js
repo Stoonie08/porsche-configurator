@@ -1,3 +1,4 @@
+import { createGreenStudio, GREEN_STUDIO, STUDIO_REVISION } from "./green_studio.js";
 import { createTimeVariants } from "./time_variants.js";
 import * as THREE from "three";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
@@ -24,6 +25,8 @@ let doorControls = null;
 let previousFrameTime = null;
 
 let panorama = null;
+let greenStudio = null;
+let groundMesh = null;
 let backgroundMode = "studio";
 let timeOfDay = "day";
 let timeVariants = null;
@@ -46,6 +49,7 @@ function refreshTimePaintMaterials() {
       paintMaterials.push({material, original});
     }
   });
+  syncStudioPaint();
 }
 function applyTimeVariant() {
   timeVariants?.apply(timeOfDay);
@@ -183,7 +187,7 @@ const interiorPresets = {
 function setNavigationLimits(view = capture()) {
   navigationInterior = Boolean(view.interior);
   const tire = activeView === "Tire" && !navigationInterior;
-  controls.enablePan = tire;
+  controls.enablePan = false; // Keep the orbit pivot centered.
   const distance = new THREE.Vector3(...view.position)
     .distanceTo(new THREE.Vector3(...view.target));
   if (navigationInterior) {
@@ -265,7 +269,22 @@ function fitView(view, aspect = camera.aspect) {
   };
 }
 
+function centeredTireView(view) {
+  if (activeView !== "Tire" || view.interior) return view;
+  const center = framingBounds
+    ? framingBounds.getCenter(new THREE.Vector3()).toArray() : [0, 0, 0];
+  const target = new THREE.Vector3(...center);
+  const offset = new THREE.Vector3(...view.position).sub(target);
+  const spherical = new THREE.Spherical().setFromVector3(offset);
+  // Match the resting elastic-orbit limit before creating the transition.
+  spherical.phi = Math.min(spherical.phi,
+    THREE.MathUtils.degToRad(elasticOrbitSettings.startAngle));
+  const position = target.clone().add(new THREE.Vector3().setFromSpherical(spherical));
+  return { ...view, position: position.toArray(), target: center };
+}
+
 function applyView(view) {
+  view = centeredTireView(view);
   setNavigationLimits(view);
   camera.position.fromArray(view.position);
   controls.target.fromArray(view.target);
@@ -297,6 +316,7 @@ const renderer = new THREE.WebGLRenderer({
 });
 
 renderer.setSize(viewer.clientWidth, viewer.clientHeight);
+// Match display pixel density, capped at 2x.
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.25;
@@ -515,10 +535,8 @@ async function selectHdri(filename, allowFallback = false) {
     }
     texture.mapping = THREE.EquirectangularReflectionMapping;
     const previous = panorama;
-    scene.environment = texture;
     panorama = texture;
-    if (backgroundMode === "panorama") scene.background = texture;
-    scene.backgroundIntensity = timeOfDay === "night" ? 0.12 : 0.3;
+    if (backgroundMode !== GREEN_STUDIO) applyStudioPreset();
     scene.backgroundBlurriness = 0.1;
     activeHdri = filename;
     try { localStorage.setItem(hdriStorageKey, filename); } catch {}
@@ -563,6 +581,86 @@ sun.shadow.normalBias = 0.005;
 
 scene.add(sun);
 scene.add(sun.target);
+
+function syncStudioPaint() {
+  if (backgroundMode === GREEN_STUDIO && greenStudio) {
+    greenStudio.setPaint(
+      selectedPaintColor ?? paintMaterials[0]?.original ?? "#eeeeec",
+      selectedPaintColor === null,
+    );
+    scene.environment = greenStudio.lighting;
+    renderer.domElement.dataset.dynamicStudio = `${STUDIO_REVISION} ${greenStudio.paintHex}`;
+  }
+}
+
+function updateGreenExposure() {
+  scene.backgroundIntensity = greenStudio.updateExposure(renderer.toneMappingExposure);
+}
+
+// Local wheel fill for Dynamic. Car is normalized to four scene units.
+const WHEEL_FILL_INTENSITY = 1.1;
+const wheelFill = new THREE.Group();
+wheelFill.name = "Dynamic wheel fill";
+wheelFill.visible = false;
+scene.add(wheelFill);
+function createWheelFill(bounds) {
+  const size = bounds.getSize(new THREE.Vector3());
+  const center = bounds.getCenter(new THREE.Vector3());
+  const longAxis = size.z >= size.x ? "z" : "x";
+  const sideAxis = longAxis === "z" ? "x" : "z";
+  const length = size[longAxis];
+  const width = size[sideAxis];
+  // Approximate axle centers from the model bounds; tune these offsets if needed.
+  for (const axle of [-0.31, 0.31]) for (const side of [-1, 1]) {
+    const target = new THREE.Object3D();
+    target.position.copy(center);
+    target.position[longAxis] += length * axle;
+    target.position[sideAxis] += side * width * 0.44;
+    target.position.y = bounds.min.y + size.y * 0.24;
+    const light = new THREE.SpotLight(
+      0xfff5e8, WHEEL_FILL_INTENSITY, width * 1.5,
+      Math.PI / 3, 1.0, 2,
+    );
+    light.position.copy(target.position);
+    light.position[sideAxis] += side * width * 0.45;
+    light.position.y += size.y * 0.12;
+    light.target = target;
+    // Fill reaches behind spokes without four additional shadow-map passes.
+    light.castShadow = false;
+    wheelFill.add(light, target);
+  }
+}
+
+function applyStudioPreset() {
+  wheelFill.visible = backgroundMode === GREEN_STUDIO;
+  const night = timeOfDay === "night";
+  const green = backgroundMode === GREEN_STUDIO;
+  if (green) {
+    if (!greenStudio) {
+      greenStudio = createGreenStudio();
+      scene.add(greenStudio.floor);
+    }
+    syncStudioPaint();
+    scene.background = greenStudio.backdrop;
+    sun.intensity = night ? 0 : 0.40;
+    updateGreenExposure();
+  } else {
+    delete renderer.domElement.dataset.dynamicStudio;
+    const studioColor = night ? (backgroundMode === "studio" ? "#b2b2b2" : "#363d48") : "#d7dddf";
+    scene.background = new THREE.Color(backgroundMode === "dark" ? "#24272c" : studioColor);
+    scene.environment = panorama;
+    scene.backgroundIntensity = night ? 0.12 : 0.3;
+    sun.intensity = night ? 0 : 3;
+  }
+  if (groundMesh) {
+    groundMesh.visible = !green;
+    if (greenStudio) {
+      greenStudio.floor.position.copy(groundMesh.position);
+      greenStudio.floor.visible = green;
+    }
+  }
+  applyGroundAppearance();
+}
 
 // Mouse and touch controls
 const controls = new OrbitControls(camera, renderer.domElement);
@@ -808,6 +906,8 @@ function sampleViewTransition(path, t) {
 
 function moveTo(view) {
   if (!view) return;
+  view = centeredTireView(view);
+  const interruptedPose = transition ? capture() : null;
   elasticOrbit.cancel();
   controls.autoRotate = false;
   ui.syncAutoRotate(false);
@@ -822,19 +922,21 @@ function moveTo(view) {
     ui.syncFov(view.fov);
     return;
   }
-  controls.minDistance = closeupMinDistance;
-  controls.enablePan = activeView === "Tire" && !view.interior;
+  controls.enablePan = false;
   controls.enableDamping = false;
-  controls.update();
-
-  transition = createViewTransition(capture(), view);
+  // Do not apply the previous interior preset's orbit limits to a camera
+  // currently between views. Begin from the exact displayed pose instead.
+  if (!interruptedPose) controls.update();
+  const from = interruptedPose ?? capture();
+  if (!navigationInterior) controls.minDistance = closeupMinDistance;
+  transition = createViewTransition(from, view);
 }
 
 controls.addEventListener("start", () => {
   autoFrame = false;
   controls.autoRotate = false;
   ui.syncAutoRotate(false);
-  if (transition) setNavigationLimits(transition.to);
+  if (transition) setNavigationLimits(capture());
   transition = null;
   controls.enableDamping = true;
   ui.manualView();
@@ -851,6 +953,7 @@ ui.connect({
         material.color.set(color);
       }
     });
+    syncStudioPaint();
   },
 
   view(name) {
@@ -909,24 +1012,11 @@ ui.connect({
         applyTimeVariant();
       }
       const night = timeOfDay === "night";
-      // Neutral background only for Light Studio at night.
-      const studioColor = night
-        ? (backgroundMode === "studio" ? "#b2b2b2" : "#363d48")
-        : "#d7dddf";
-      if (backgroundMode === "panorama") {
-        scene.background = panorama || new THREE.Color(studioColor);
-      } else {
-        scene.background = new THREE.Color(
-          backgroundMode === "dark" ? "#24272c" : studioColor,
-        );
-      }
-      applyGroundAppearance();
       if (key === "timeOfDay") {
         scene.environmentIntensity = night ? 0.16 : 0.5;
         renderer.toneMappingExposure = night ? 0.85 : 1.25;
-        sun.intensity = night ? 0 : 3;
-        scene.backgroundIntensity = night ? 0.12 : 0.3;
       }
+      applyStudioPreset();
     }
 
     if (key === "brightness") {
@@ -935,6 +1025,7 @@ ui.connect({
 
     if (key === "exposure") {
       renderer.toneMappingExposure = value;
+      if (backgroundMode === GREEN_STUDIO) updateGreenExposure();
     }
 
     if (key === "rotation") {
@@ -999,6 +1090,7 @@ loader.load(
     });
 
     const carBounds = new THREE.Box3().setFromObject(model);
+    createWheelFill(carBounds);
     framingBounds = carBounds.clone();
     const groundY = carBounds.min.y - 0.005;
 
@@ -1031,12 +1123,13 @@ loader.load(
       }),
     );
 
+    groundMesh = ground;
     groundMaterial = ground.material;
-    applyGroundAppearance();
     ground.rotation.x = -Math.PI / 2;
     ground.position.y = groundY;
     ground.receiveShadow = true;
     scene.add(ground);
+    applyStudioPreset();
 
     // Broad soft oval beneath the detailed contact shadow.
     const baseShadowSettings = {
@@ -1508,17 +1601,6 @@ loader.load(
     };
 
     // Camera presets
-    const viewDistance = distance * 0.75;
-
-    const makeView = (direction) => ({
-      position: new THREE.Vector3(...direction)
-        .normalize()
-        .multiplyScalar(viewDistance)
-        .toArray(),
-      target: [0, 0, 0],
-      fov: 20,
-    });
-
     presets = {
       ...interiorPresets,
       Overview: overview,
@@ -1530,10 +1612,11 @@ loader.load(
         fill: 0.9,
       },
       Side: {
-        ...makeView([1, 0.15, 0]),
-        fitToBounds: true,
-        mobileFill: 0.92, // Side profile needs extra horizontal clearance on phones.
-        fill: 0.99, // Increase toward 0.98 for tighter framing.
+        position: [6.692418668117356, 4.100594461979621e-16, 0.24162134700819923],
+        target: [0, 0, 0],
+        fov: 20,
+        preserveDesktopFraming: true,
+        mobileFill: 0.92,
       },
       Rear: {
         position: [
@@ -1551,13 +1634,10 @@ loader.load(
       },
 
       Tire: {
-        position: [
-          1.4962581340216916, -0.10506878645395193, -1.9585883798814994,
-        ],
-        target: [
-          -0.8104223428854729, -0.15550155773199673, -0.09559836838965592,
-        ],
-        fov: 50,
+        position: [3.242937566664891, -0.12440124618559677, -3.440672121647491],
+        target: [0, 0, 0],
+        fov: 20,
+        preserveDesktopFraming: true,
       },
     };
 
@@ -1683,5 +1763,6 @@ renderer.setAnimationLoop(() => {
 // Release hotspot DOM and animation bindings during Vite hot replacement.
 if (import.meta.hot) import.meta.hot.dispose(() => {
   doorControls?.dispose();
+  greenStudio?.dispose();
   loadingScreen.dispose();
 });
