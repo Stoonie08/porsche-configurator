@@ -110,6 +110,10 @@ export function createUI() {
           </div>
         </div>
 
+        <div style="display:flex;justify-content:flex-end;padding:10px 4px 4px">
+          ${import.meta.env.DEV ? `<button type="button" id="paint-admin-toggle" style="border:1px solid rgba(150,155,160,.3);border-radius:14px;background:rgba(240,242,244,.72);backdrop-filter:blur(14px);padding:9px 14px;font:600 12px system-ui;cursor:pointer;color:#273035">Edit paint colors</button>` : ""}
+        </div>
+
         <nav id="views" aria-label="Camera views"></nav>
 
         <p class="viewer-caption">
@@ -271,13 +275,14 @@ export function createUI() {
         <details open class="option-section paint-section">
           <summary>
             Exterior colors
-            <span id="paint-label" class="paint-summary-label">Original White</span>
+            <span id="paint-label" class="paint-summary-label">White</span>
           </summary>
 
           <div class="paint-layout">
             <p class="group-label">Essentials</p>
             <div id="paint-swatches"></div>
             <p id="paint-help" class="note">Loading paint material…</p>
+
           </div>
         </details>
 
@@ -348,9 +353,41 @@ export function createUI() {
     ["Chalk", "#c9c5bc"],
     ["Jet black", "#151719"],
     ["Guards red", "#ba2029"],
-    ["Forest green", "#234b3a"],
-    ["Ocean blue", "#294c70"],
+    ["Oak Green", "#384d3d"],
+    ["Ocean blue", "#5697B3"],
   ];
+
+  // Paint editor: user-side adjustments, persisted locally per browser.
+  const paintDefaults = Object.fromEntries(paints.map(([name, color]) => [name, color]));
+  const paintStorageKey = "porsche-paint-overrides-v2";
+  const isHex = (v) => typeof v === "string" && /^#[0-9a-f]{6}$/i.test(v);
+  if (import.meta.env.DEV) try {
+    const saved = JSON.parse(localStorage.getItem(paintStorageKey) || "{}");
+    paints.forEach((entry) => {
+      if (entry[0] !== "Original" && isHex(saved[entry[0]])) entry[1] = saved[entry[0]];
+    });
+  } catch { /* Storage may be unavailable. */ }
+  const getPaint = (name) => paints.find(([n]) => n === name);
+  function applyPaint(name) {
+    const entry = getPaint(name);
+    if (!entry || typeof actions.paint !== "function") return;
+    state.paint = name;
+    actions.paint(name === "Original" ? null : entry[1]);
+    refresh();
+  }
+  function savePaints() {
+    const overrides = {};
+    paints.forEach(([name, color]) => {
+      if (name !== "Original" && color.toLowerCase() !== paintDefaults[name].toLowerCase()) overrides[name] = color;
+    });
+    try { localStorage.setItem(paintStorageKey, JSON.stringify(overrides)); }
+    catch { /* Private browsing may block storage. */ }
+  }
+  function updateSwatch(name) {
+    const entry = getPaint(name);
+    const button = [...document.querySelectorAll("#paint-swatches .swatch")].find(b => b.dataset.value === name);
+    if (entry && button) button.style.setProperty("--paint", entry[1]);
+  }
 
   let actions = {};
   let ready = false;
@@ -403,7 +440,7 @@ export function createUI() {
     selectionList(document.querySelector("#selection-list"));
     selectionList(document.querySelector("#dialog-selection"));
 
-    document.querySelector("#paint-label").textContent = state.paint === "Original" ? "Original White" : state.paint;
+    document.querySelector("#paint-label").textContent = state.paint === "Original" ? "White" : state.paint;
     document.querySelector("#wheel-label").textContent = state.wheels;
     document.querySelector("#seat-label").textContent = state.seats;
 
@@ -424,19 +461,162 @@ export function createUI() {
     button.dataset.selection = "paint";
     button.dataset.value = name;
     button.disabled = true;
-    const label = name === "Original" ? "Original White" : name;
+    const label = name === "Original" ? "White" : name;
     button.title = label;
     button.setAttribute("aria-label", label);
     button.innerHTML = paintLettering(label);
 
     button.onclick = () => {
-      actions.paint(name === "Original" ? null : color);
-      state.paint = name;
-      refresh();
+      applyPaint(name);
+      if (paintAdminSelect) paintAdminSelect.value = name;
     };
 
     document.querySelector("#paint-swatches").append(button);
   });
+
+  let paintAdminSelect = null;
+  if (import.meta.env.DEV) {
+  // Compact floating paint editor within the 3D viewer.
+  const paintAdmin = document.createElement("section");
+  paintAdmin.id = "paint-admin-panel";
+  paintAdmin.setAttribute("aria-label", "Paint color editor");
+  Object.assign(paintAdmin.style, {
+    position: "fixed", left: "24px", top: "110px", width: "260px", maxWidth: "calc(100vw - 24px)",
+    zIndex: "110", padding: "14px", boxSizing: "border-box",
+    background: "rgba(235,238,241,.68)", backdropFilter: "blur(22px) saturate(145%)",
+    webkitBackdropFilter: "blur(22px) saturate(145%)",
+    border: "1px solid rgba(255,255,255,.8)", borderRadius: "20px",
+    boxShadow: "0 10px 30px rgba(0,0,0,.09)", color: "#202528",
+    font: "13px system-ui, sans-serif", display: "none"
+  });
+  paintAdmin.innerHTML = `
+    <div id="paint-admin-drag-handle" style="display:flex;justify-content:space-between;align-items:center;margin:-5px -4px 12px;padding:5px 4px;cursor:grab;user-select:none;touch-action:none">
+      <strong style="font-size:15px">Paint editor <span style="font-weight:400;font-size:11px;opacity:.6">⋮⋮</span></strong>
+      <button type="button" id="paint-admin-close" aria-label="Close paint editor" style="border:0;background:transparent;cursor:pointer;font-size:20px;color:inherit">×</button>
+    </div>
+    <label for="paint-admin-select" style="display:block;margin-bottom:5px">Paint</label>
+    <select id="paint-admin-select" style="width:100%;padding:8px;border-radius:10px;border:1px solid #c6cdd0;background:rgba(255,255,255,.8);margin-bottom:12px"></select>
+    <div style="display:flex;align-items:center;gap:8px;margin-bottom:12px">
+      <input type="color" id="paint-admin-picker" aria-label="Pick paint color" style="width:48px;height:40px;border:0;padding:0;background:transparent;cursor:pointer">
+      <input id="paint-admin-hex" aria-label="Paint hex color" maxlength="7" spellcheck="false" style="flex:1;min-width:0;padding:9px;border-radius:10px;border:1px solid #c6cdd0;background:rgba(255,255,255,.8);font:inherit">
+    </div>
+    <label for="paint-admin-hue" style="display:flex;justify-content:space-between">Hue <span id="paint-admin-hue-val"></span></label>
+    <input id="paint-admin-hue" type="range" min="0" max="360" style="width:100%;margin:5px 0 9px">
+    <label for="paint-admin-sat" style="display:flex;justify-content:space-between">Saturation <span id="paint-admin-sat-val"></span></label>
+    <input id="paint-admin-sat" type="range" min="0" max="100" style="width:100%;margin:5px 0 9px">
+    <label for="paint-admin-light" style="display:flex;justify-content:space-between">Lightness <span id="paint-admin-light-val"></span></label>
+    <input id="paint-admin-light" type="range" min="0" max="100" style="width:100%;margin:5px 0 12px">
+    <div style="display:flex;gap:6px">
+      <button type="button" id="paint-admin-reset" style="flex:1;border:1px solid #c6cdd0;background:rgba(255,255,255,.7);border-radius:10px;padding:9px;cursor:pointer">Reset</button>
+      <button type="button" id="paint-admin-export" style="flex:1;border:0;background:#202528;color:white;border-radius:10px;padding:9px;cursor:pointer">Export JSON</button>
+    </div>
+    <div style="font-size:10px;opacity:.75;margin-top:9px">Changes preview live and save in this browser. Export JSON to keep your values for source updates.</div>`;
+  // Attach to document, not the viewer, so the editor can move freely across the page.
+  document.body.append(paintAdmin);
+  const dragHandle = paintAdmin.querySelector("#paint-admin-drag-handle");
+  let dragState = null;
+  dragHandle.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0 || event.target.closest("button")) return;
+    const rect = paintAdmin.getBoundingClientRect();
+    dragState = { id: event.pointerId, x: event.clientX - rect.left, y: event.clientY - rect.top };
+    dragHandle.setPointerCapture(event.pointerId);
+    dragHandle.style.cursor = "grabbing";
+    event.preventDefault();
+  });
+  dragHandle.addEventListener("pointermove", (event) => {
+    if (!dragState || dragState.id !== event.pointerId) return;
+    const rect = paintAdmin.getBoundingClientRect();
+    const x = Math.max(0, Math.min(window.innerWidth - rect.width, event.clientX - dragState.x));
+    const y = Math.max(0, Math.min(window.innerHeight - rect.height, event.clientY - dragState.y));
+    paintAdmin.style.left = `${x}px`;
+    paintAdmin.style.top = `${y}px`;
+  });
+  const stopDragging = () => { dragState = null; dragHandle.style.cursor = "grab"; };
+  dragHandle.addEventListener("pointerup", stopDragging);
+  dragHandle.addEventListener("pointercancel", stopDragging);
+  paintAdminSelect = paintAdmin.querySelector("#paint-admin-select");
+  paints.filter(([name]) => name !== "Original").forEach(([name]) => {
+    const option = document.createElement("option");
+    option.value = name; option.textContent = name;
+    paintAdminSelect.append(option);
+  });
+  const picker = paintAdmin.querySelector("#paint-admin-picker");
+  const hex = paintAdmin.querySelector("#paint-admin-hex");
+  const hue = paintAdmin.querySelector("#paint-admin-hue");
+  const sat = paintAdmin.querySelector("#paint-admin-sat");
+  const light = paintAdmin.querySelector("#paint-admin-light");
+  function hexToHsl(value) {
+    let [r,g,b] = [1,3,5].map(i => parseInt(value.slice(i,i+2),16)/255);
+    const max = Math.max(r,g,b), min = Math.min(r,g,b), d = max-min;
+    let h = 0, s = 0, l = (max+min)/2;
+    if (d) {
+      s = d / (1-Math.abs(2*l-1));
+      switch(max) { case r: h=((g-b)/d)%6; break; case g: h=(b-r)/d+2; break; default: h=(r-g)/d+4; }
+      h = (h*60+360)%360;
+    }
+    return [Math.round(h),Math.round(s*100),Math.round(l*100)];
+  }
+  function hslToHex(h,s,l) {
+    s/=100; l/=100;
+    const c=(1-Math.abs(2*l-1))*s, x=c*(1-Math.abs((h/60)%2-1)), m=l-c/2;
+    let rgb=h<60?[c,x,0]:h<120?[x,c,0]:h<180?[0,c,x]:h<240?[0,x,c]:h<300?[x,0,c]:[c,0,x];
+    return "#"+rgb.map(v=>Math.round((v+m)*255).toString(16).padStart(2,"0")).join("");
+  }
+  function refreshPaintAdmin() {
+    const entry = getPaint(paintAdminSelect.value);
+    if (!entry) return;
+    picker.value = entry[1]; hex.value = entry[1].toUpperCase();
+    const [h,s,l] = hexToHsl(entry[1]);
+    hue.value=h; sat.value=s; light.value=l;
+    paintAdmin.querySelector("#paint-admin-hue-val").textContent=h+"°";
+    paintAdmin.querySelector("#paint-admin-sat-val").textContent=s+"%";
+    paintAdmin.querySelector("#paint-admin-light-val").textContent=l+"%";
+  }
+  function setEditedPaint(value) {
+    if (!isHex(value)) return;
+    const entry = getPaint(paintAdminSelect.value);
+    if (!entry || entry[0] === "Original") return;
+    entry[1]=value.toLowerCase();
+    updateSwatch(entry[0]);
+    savePaints();
+    applyPaint(entry[0]);
+    refreshPaintAdmin();
+  }
+  paintAdminSelect.addEventListener("change", () => { applyPaint(paintAdminSelect.value); refreshPaintAdmin(); });
+  picker.addEventListener("input", () => setEditedPaint(picker.value));
+  hex.addEventListener("change", () => { if (isHex(hex.value)) setEditedPaint(hex.value); else refreshPaintAdmin(); });
+  for (const input of [hue,sat,light]) input.addEventListener("input", () => {
+    setEditedPaint(hslToHex(+hue.value,+sat.value,+light.value));
+  });
+  document.querySelector("#paint-admin-toggle").addEventListener("click", () => {
+    const opening = paintAdmin.style.display === "none";
+    paintAdmin.style.display = opening ? "block" : "none";
+    if (opening) {
+      paintAdminSelect.value = state.paint !== "Original" ? state.paint : "Oak Green";
+      applyPaint(paintAdminSelect.value);
+      refreshPaintAdmin();
+    }
+  });
+  paintAdmin.querySelector("#paint-admin-close").addEventListener("click", () => { paintAdmin.style.display="none"; });
+  paintAdmin.querySelector("#paint-admin-reset").addEventListener("click", () => {
+    setEditedPaint(paintDefaults[paintAdminSelect.value]);
+  });
+  paintAdmin.querySelector("#paint-admin-export").addEventListener("click", () => {
+    const data=Object.fromEntries(paints.map(([name,color])=>[name,color]));
+    const blob=new Blob([JSON.stringify(data,null,2)+"\\n"],{type:"application/json"});
+    const url=URL.createObjectURL(blob);
+    const link=document.createElement("a"); link.href=url;link.download="paint-colors.json";
+    document.body.append(link);link.click();link.remove();
+    setTimeout(()=>URL.revokeObjectURL(url),1000);
+  });
+  refreshPaintAdmin();
+  window.addEventListener("porsche-admin-visibility", (event) => {
+    const visible = Boolean(event.detail);
+    document.querySelector("#paint-admin-toggle").hidden = !visible;
+    if (!visible) paintAdmin.style.display = "none";
+  });
+  document.querySelector("#paint-admin-toggle").hidden = true;
+  }
 
   // Wheel images: keep file names and requested display order together.
   const wheelFiles = [
@@ -863,6 +1043,7 @@ export function createUI() {
       cameraToolsButton.hidden = !admin;
       devPanel.hidden = !admin;
       devPanel.open = admin;
+      window.dispatchEvent(new CustomEvent("porsche-admin-visibility", { detail: admin }));
       cameraToolsButton.setAttribute("aria-expanded", String(admin));
     };
     eye.onclick = () => applyMode(eye.getAttribute("aria-pressed") !== "true");

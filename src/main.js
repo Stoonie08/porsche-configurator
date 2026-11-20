@@ -1,3 +1,5 @@
+import { createLocalReflections } from "./local_reflections.js";
+let localReflections = null;
 import { createGreenStudio, GREEN_STUDIO, STUDIO_REVISION } from "./green_studio.js";
 import { createTimeVariants } from "./time_variants.js";
 import * as THREE from "three";
@@ -5,6 +7,7 @@ import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { EffectComposer } from "three/addons/postprocessing/EffectComposer.js";
 import { RenderPass } from "three/addons/postprocessing/RenderPass.js";
+import { GTAOPass } from "three/addons/postprocessing/GTAOPass.js";
 import { BokehPass } from "three/addons/postprocessing/BokehPass.js";
 import { UnrealBloomPass } from "three/addons/postprocessing/UnrealBloomPass.js";
 import { OutputPass } from "three/addons/postprocessing/OutputPass.js";
@@ -25,6 +28,66 @@ let doorControls = null;
 let previousFrameTime = null;
 
 let panorama = null;
+let darkBlurredPanorama = null;
+// A separate, low-frequency HDRI for Dark studio. The original HDRI stays
+// untouched for Light/Dynamic and for the neutral reflection materials.
+function makeSoftDarkHdri(source) {
+  const image = source?.image;
+  const data = image?.data;
+  const width = image?.width;
+  const height = image?.height;
+  if (!data || !width || !height) return null;
+  const channels = data.length / (width * height);
+  if (channels !== 4 && channels !== 3) return null;
+  const half = source.type === THREE.HalfFloatType;
+  const read = (i) => half ? THREE.DataUtils.fromHalfFloat(data[i]) : data[i];
+  // Average blocks of source pixels, then apply a broad wraparound blur.
+  // Filtering HDR values (not an 8-bit canvas) preserves highlight energy.
+  const w = Math.max(16, Math.floor(width / 8));
+  const h = Math.max(8, Math.floor(height / 8));
+  const pixels = new Float32Array(w * h * 4);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const startX = Math.floor(x * width / w);
+    const endX = Math.max(startX + 1, Math.floor((x + 1) * width / w));
+    const startY = Math.floor(y * height / h);
+    const endY = Math.max(startY + 1, Math.floor((y + 1) * height / h));
+    const dst = (y * w + x) * 4;
+    let count = 0;
+    for (let sy = startY; sy < endY; sy++) for (let sx = startX; sx < endX; sx++) {
+      const src = (sy * width + sx) * channels;
+      for (let c = 0; c < 3; c++) pixels[dst + c] += read(src + c);
+      count++;
+    }
+    for (let c = 0; c < 3; c++) pixels[dst + c] /= count;
+    pixels[dst + 3] = 1;
+  }
+  // Repeated 3x3 box filtering smooths sharp studio panels while retaining
+  // broad illumination gradients. Horizontal wrapping keeps the HDR seam clean.
+  let blurred = pixels;
+  for (let pass = 0; pass < 4; pass++) {
+    const next = new Float32Array(blurred.length);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const dst = (y * w + x) * 4;
+      for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) {
+        const xx = (x + dx + w) % w;
+        const yy = Math.min(h - 1, Math.max(0, y + dy));
+        const src = (yy * w + xx) * 4;
+        for (let c = 0; c < 3; c++) next[dst + c] += blurred[src + c] / 25;
+      }
+      next[dst + 3] = 1;
+    }
+    blurred = next;
+  }
+  const output = new Uint16Array(blurred.length);
+  for (let i = 0; i < blurred.length; i++) output[i] = THREE.DataUtils.toHalfFloat(blurred[i]);
+  const texture = new THREE.DataTexture(output, w, h, THREE.RGBAFormat, THREE.HalfFloatType);
+  texture.mapping = THREE.EquirectangularReflectionMapping;
+  texture.colorSpace = source.colorSpace;
+  texture.wrapS = THREE.RepeatWrapping;
+  texture.needsUpdate = true;
+  return texture;
+}
+
 let greenStudio = null;
 let groundMesh = null;
 let backgroundMode = "studio";
@@ -33,6 +96,79 @@ let timeVariants = null;
 let timeVariantRoot = null;
 let selectedPaintColor = null;
 const originalPaintColors = new WeakMap();
+// Keep metallic wheel/rim reflections neutral when Dynamic colors its studio lighting.
+// Match named wheel metal parts only; tires and brake components are intentionally excluded.
+const rimPartPattern = /(?:^|[_\\s.-])(rim|rims|wheel|wheels|spoke|spokes|alloy)(?:$|[_\\s.-])/i;
+const rimExcludePattern = /tire|tyre|rubber|brake|caliper|rotor|disc|disk|hubcap|wheelarch|wheelwell|paint/i;
+const neutralRimMaterials = new Set();
+function isolateRimMaterials(root) {
+  if (!root) return;
+  root.traverse((object) => {
+    if (!object.isMesh) return;
+    const materials = Array.isArray(object.material) ? object.material : [object.material];
+    let changed = false;
+    const replacements = materials.map((material) => {
+      if (!material || !material.isMeshStandardMaterial) return material;
+      const part = `${object.name} ${material.name}`;
+      if (!rimPartPattern.test(part) || rimExcludePattern.test(part)) return material;
+      if (material.userData?.neutralDynamicRim) {
+        neutralRimMaterials.add(material);
+        return material;
+      }
+      const isolated = material.clone();
+      isolated.userData.neutralDynamicRim = true;
+      neutralRimMaterials.add(isolated);
+      changed = true;
+      return isolated;
+    });
+    if (changed) object.material = Array.isArray(object.material) ? replacements : replacements[0];
+  });
+  updateNeutralRimReflections();
+}
+function updateNeutralRimReflections() {
+  for (const material of neutralRimMaterials) {
+    // Material-level envMap takes precedence over scene.environment.
+    material.envMap = backgroundMode === GREEN_STUDIO ? panorama : null;
+    material.needsUpdate = true;
+  }
+}
+// Opt reflective non-paint components into the neutral HDRI rather than the
+// Dynamic studio's paint-matched environment. Never change the body clearcoat.
+const neutralDetailMaterials = new Set();
+const reflectiveDetailNames = /(?:^|[_\s.\-])(glass|glazing|window|windshield|windscreen|chrome|polished|mirror|metaltrim|metal_trim|exhaust|tailpipe|badge|emblem)(?:$|[_\s.\-])/i;
+const reflectiveDetailExclude = /paint|body|clearcoat|tire|tyre|rubber|lamp|headlight|taillight|lightbar|lens|caliper/i;
+function isolateReflectiveDetails(root) {
+  if (!root) return;
+  root.traverse(object => {
+    if (!object.isMesh) return;
+    const materials = Array.isArray(object.material) ? object.material : [object.material];
+    let changed = false;
+    const replacements = materials.map(material => {
+      if (!material?.isMeshStandardMaterial) return material;
+      const partName = `${object.name} ${material.name}`;
+      if (!reflectiveDetailNames.test(partName) || reflectiveDetailExclude.test(partName)) return material;
+      if (material.userData?.neutralDetailReflection) {
+        neutralDetailMaterials.add(material);
+        return material;
+      }
+      const isolated = material.clone();
+      isolated.userData.neutralDetailReflection = true;
+      neutralDetailMaterials.add(isolated);
+      changed = true;
+      return isolated;
+    });
+    if (changed) object.material = Array.isArray(object.material) ? replacements : replacements[0];
+  });
+  updateNeutralDetailReflections();
+}
+function updateNeutralDetailReflections() {
+  for (const material of neutralDetailMaterials) {
+    // Keep the original scene environment until the neutral HDRI has loaded.
+    // Never replace a valid reflection with an empty/black environment.
+    material.envMap = backgroundMode === GREEN_STUDIO && panorama ? panorama : null;
+    material.needsUpdate = true;
+  }
+}
 function refreshTimePaintMaterials() {
   if (!timeVariantRoot) return;
   paintMaterials.length = 0;
@@ -49,6 +185,8 @@ function refreshTimePaintMaterials() {
       paintMaterials.push({material, original});
     }
   });
+  isolateRimMaterials(timeVariantRoot);
+  isolateReflectiveDetails(timeVariantRoot);
   syncStudioPaint();
 }
 function applyTimeVariant() {
@@ -63,9 +201,12 @@ const groundSettings = {
 };
 function applyGroundAppearance() {
   if (!groundMaterial) return;
-  const settings = groundSettings[timeOfDay === "night" ? "night" : "day"];
+  const settings = backgroundMode === "dark"
+    ? { color: "#292c32", roughness: 0.78 }
+    : groundSettings[timeOfDay === "night" ? "night" : "day"];
   groundMaterial.color.set(settings.color);
   groundMaterial.roughness = settings.roughness;
+
 }
 // Live testing; edit groundSettings above to retain values after a reload.
 window.setGroundAppearance = (changes = {}, mode = timeOfDay) => {
@@ -313,6 +454,7 @@ camera.position.set(5, 3, 5);
 // Renderer
 const renderer = new THREE.WebGLRenderer({
   antialias: true,
+  preserveDrawingBuffer: true, // Allows reliable PNG capture after composer.render().
 });
 
 renderer.setSize(viewer.clientWidth, viewer.clientHeight);
@@ -323,6 +465,9 @@ renderer.toneMappingExposure = 1.25;
 
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+// Refresh shadow maps during normal rendering to avoid stale shadows.
+renderer.shadowMap.autoUpdate = true;
+renderer.shadowMap.needsUpdate = true;
 
 viewer.prepend(renderer.domElement);
 
@@ -341,6 +486,38 @@ const composer = new EffectComposer(renderer, renderTarget);
 composer.setPixelRatio(renderer.getPixelRatio());
 composer.setSize(viewer.clientWidth, viewer.clientHeight);
 composer.addPass(new RenderPass(scene, camera));
+
+// Temporary screen-space ambient occlusion until baked AO maps are available.
+// GTAO runs after the beauty render and before depth of field / bloom.
+const gtao = new GTAOPass(scene, camera, viewer.clientWidth, viewer.clientHeight);
+const globalAOSettings = {
+  enabled: true,
+  radius: 0.2,
+  intensity: 0.65,
+};
+gtao.enabled = globalAOSettings.enabled;
+gtao.output = GTAOPass.OUTPUT.Default;
+gtao.updateGtaoMaterial({ radius: globalAOSettings.radius });
+gtao.blendIntensity = globalAOSettings.intensity;
+composer.addPass(gtao);
+
+// Optional console controls: setGlobalAO({ enabled: false }) or
+// setGlobalAO({ radius: 0.15, intensity: 0.5 }).
+window.setGlobalAO = (changes = {}) => {
+  if (typeof changes.enabled === "boolean") {
+    globalAOSettings.enabled = changes.enabled;
+    gtao.enabled = changes.enabled;
+  }
+  if (typeof changes.radius === "number" && Number.isFinite(changes.radius)) {
+    globalAOSettings.radius = THREE.MathUtils.clamp(changes.radius, 0.01, 2);
+    gtao.updateGtaoMaterial({ radius: globalAOSettings.radius });
+  }
+  if (typeof changes.intensity === "number" && Number.isFinite(changes.intensity)) {
+    globalAOSettings.intensity = THREE.MathUtils.clamp(changes.intensity, 0, 2);
+    gtao.blendIntensity = globalAOSettings.intensity;
+  }
+  return { ...globalAOSettings };
+};
 
 const bokeh = new BokehPass(scene, camera, {
   focus: 0.96,
@@ -516,7 +693,49 @@ hdriLabel.append(hdriMessage);
 // Keep environment selection beside the camera developer settings.
 const hdriControls = document.querySelector("#dev-panel .dev-content");
 hdriLabel.style.gridColumn = "1 / -1";
-hdriControls.insertBefore(hdriLabel, document.querySelector("#dev-fine-adjustments"));
+if (hdriControls) hdriControls.insertBefore(hdriLabel, document.querySelector("#dev-fine-adjustments"));
+
+// HDR tilt trial: keep the existing horizontal rotation control.
+const hdrTiltControls = [];
+for (const [axis, title] of [["x", "HDR tilt X"], ["z", "HDR tilt Z"]]) {
+  const label = document.createElement("label");
+  label.style.gridColumn = "1 / -1";
+  const caption = document.createElement("span");
+  const slider = document.createElement("input");
+  slider.type = "range";
+  slider.min = "-180";
+  slider.max = "180";
+  slider.step = "1";
+  slider.value = "0";
+  slider.id = `hdr-tilt-${axis}`;
+  slider.style.width = "100%";
+  label.htmlFor = slider.id;
+  const updateCaption = () => { caption.textContent = `${title}: ${slider.value}°`; };
+  updateCaption();
+  slider.addEventListener("input", () => {
+    scene.environmentRotation[axis] = THREE.MathUtils.degToRad(Number(slider.value));
+    scene.backgroundRotation[axis] = scene.environmentRotation[axis];
+    updateCaption();
+  });
+  // Capture local reflections once on release, rather than throughout dragging.
+  slider.addEventListener("change", () => localReflections?.refresh());
+  label.append(caption, slider);
+  hdriControls.insertBefore(label, document.querySelector("#dev-fine-adjustments"));
+  hdrTiltControls.push({ slider, updateCaption });
+}
+const resetHdrTilt = document.createElement("button");
+resetHdrTilt.type = "button";
+resetHdrTilt.textContent = "Reset HDR tilt";
+resetHdrTilt.addEventListener("click", () => {
+  scene.environmentRotation.x = scene.environmentRotation.z = 0;
+  scene.backgroundRotation.x = scene.backgroundRotation.z = 0;
+  for (const { slider, updateCaption } of hdrTiltControls) {
+    slider.value = "0";
+    updateCaption();
+  }
+  localReflections?.refresh();
+});
+hdriControls.insertBefore(resetHdrTilt, document.querySelector("#dev-fine-adjustments"));
 
 async function selectHdri(filename, allowFallback = false) {
   if (!hdriFiles.includes(filename)) return;
@@ -536,6 +755,10 @@ async function selectHdri(filename, allowFallback = false) {
     texture.mapping = THREE.EquirectangularReflectionMapping;
     const previous = panorama;
     panorama = texture;
+    darkBlurredPanorama?.dispose();
+    darkBlurredPanorama = makeSoftDarkHdri(texture);
+    updateNeutralRimReflections();
+    updateNeutralDetailReflections();
     if (backgroundMode !== GREEN_STUDIO) applyStudioPreset();
     scene.backgroundBlurriness = 0.1;
     activeHdri = filename;
@@ -583,6 +806,7 @@ scene.add(sun);
 scene.add(sun.target);
 
 function syncStudioPaint() {
+  localReflections?.refresh();
   if (backgroundMode === GREEN_STUDIO && greenStudio) {
     greenStudio.setPaint(
       selectedPaintColor ?? paintMaterials[0]?.original ?? "#eeeeec",
@@ -625,16 +849,35 @@ function createWheelFill(bounds) {
     light.position[sideAxis] += side * width * 0.45;
     light.position.y += size.y * 0.12;
     light.target = target;
-    // Fill reaches behind spokes without four additional shadow-map passes.
-    light.castShadow = false;
+    // Tight local shadow range helps resolve the small spoke-to-rotor gap.
+    light.castShadow = true;
+    light.shadow.mapSize.set(1024, 1024);
+    light.shadow.camera.near = 0.02;
+    light.shadow.camera.far = light.distance;
+    light.shadow.bias = -0.00002;
+    light.shadow.normalBias = 0.0003;
     wheelFill.add(light, target);
   }
 }
 
 function applyStudioPreset() {
-  wheelFill.visible = backgroundMode === GREEN_STUDIO;
+  // Local probes remain enabled; Dynamic captures exclude the tinted studio surfaces.
+  localReflections?.setEnabled(true);
+  localReflections?.refresh();
+  wheelFill.visible = backgroundMode === GREEN_STUDIO || backgroundMode === "studio";
   const night = timeOfDay === "night";
   const green = backgroundMode === GREEN_STUDIO;
+  // Dynamic-only shadow acne correction: retain real-time shadows, but offset
+  // shadow lookups away from curved bodywork to avoid repeating stripe artifacts.
+  // Restore the original settings in Light and other studio modes.
+  sun.shadow.normalBias = green ? 0.025 : 0.005;
+  sun.shadow.bias = green ? -0.00005 : 0;
+  wheelFill.traverse((object) => {
+    if (!object.isLight || !object.shadow) return;
+    object.shadow.normalBias = green ? 0.012 : 0.0003;
+    object.shadow.bias = green ? 0.0001 : -0.00002;
+  });
+  renderer.shadowMap.needsUpdate = true;
   if (green) {
     if (!greenStudio) {
       greenStudio = createGreenStudio();
@@ -647,10 +890,14 @@ function applyStudioPreset() {
   } else {
     delete renderer.domElement.dataset.dynamicStudio;
     const studioColor = night ? (backgroundMode === "studio" ? "#b2b2b2" : "#363d48") : "#d7dddf";
-    scene.background = new THREE.Color(backgroundMode === "dark" ? "#24272c" : studioColor);
-    scene.environment = panorama;
-    scene.backgroundIntensity = night ? 0.12 : 0.3;
-    sun.intensity = night ? 0 : 3;
+    const darkStudio = backgroundMode === "dark";
+    scene.background = new THREE.Color(darkStudio ? "#191c22" : studioColor);
+    scene.environment = darkStudio ? (darkBlurredPanorama ?? panorama) : panorama;
+    scene.backgroundIntensity = darkStudio ? 0.08 : (night ? 0.12 : 0.3);
+    // Dark mode retains the HDRI reflections but dims the environment and key light.
+    // Do not change the global day/night selection when switching studio backgrounds.
+    scene.environmentIntensity = darkStudio ? 0.18 : (night ? 0.16 : 0.5);
+    sun.intensity = darkStudio ? (night ? 0 : 0.55) : (night ? 0 : 3);
   }
   if (groundMesh) {
     groundMesh.visible = !green;
@@ -660,6 +907,8 @@ function applyStudioPreset() {
     }
   }
   applyGroundAppearance();
+  updateNeutralRimReflections();
+  updateNeutralDetailReflections();
 }
 
 // Mouse and touch controls
@@ -954,6 +1203,8 @@ ui.connect({
       }
     });
     syncStudioPaint();
+    // Keep the Dynamic studio gradient and floor synchronized with the paint.
+    if (backgroundMode === GREEN_STUDIO) applyStudioPreset();
   },
 
   view(name) {
@@ -1021,16 +1272,19 @@ ui.connect({
 
     if (key === "brightness") {
       scene.environmentIntensity = value;
+      localReflections?.refresh();
     }
 
     if (key === "exposure") {
       renderer.toneMappingExposure = value;
+      localReflections?.refresh();
       if (backgroundMode === GREEN_STUDIO) updateGreenExposure();
     }
 
     if (key === "rotation") {
       scene.environmentRotation.y = THREE.MathUtils.degToRad(value);
       scene.backgroundRotation.y = scene.environmentRotation.y;
+      localReflections?.refresh();
     }
   },
 });
@@ -1052,6 +1306,8 @@ loader.load(
     const model = new THREE.Group();
     model.add(gltf.scene);
     timeVariantRoot = gltf.scene;
+    isolateRimMaterials(timeVariantRoot);
+    isolateReflectiveDetails(timeVariantRoot);
     timeVariants = gltf.userData.timeVariantsController;
     dofModel = model;
     scene.add(model);
@@ -1092,6 +1348,24 @@ loader.load(
     const carBounds = new THREE.Box3().setFromObject(model);
     createWheelFill(carBounds);
     framingBounds = carBounds.clone();
+    localReflections = createLocalReflections(renderer, scene, model, carBounds, {
+      beforeCapture() {
+        if (backgroundMode !== GREEN_STUDIO) return null;
+        // Only the probe capture is neutralized; the viewer's blue gradient,
+        // sharp horizon, floor and shadows remain untouched.
+        const previousBackground = scene.background;
+        const hidden = [greenStudio?.floor, groundMesh, contactShadowPlane]
+          .filter(Boolean).map(object => [object, object.visible]);
+        scene.background = new THREE.Color(0x808080);
+        for (const [object] of hidden) object.visible = false;
+        return () => {
+          scene.background = previousBackground;
+          for (const [object, visible] of hidden) object.visible = visible;
+        };
+      },
+    });
+    localReflections.setEnabled(true);
+    window.refreshLocalReflections = () => localReflections?.refresh();
     const groundY = carBounds.min.y - 0.005;
 
     // Ground fade texture
@@ -1685,8 +1959,290 @@ loader.load(
   },
 );
 
+// High-quality still export: temporarily render the existing composer at a larger
+// resolution, preserving the camera and all enabled postprocessing passes.
+let exportingStill = false;
+const stillButton = document.createElement("button");
+stillButton.type = "button";
+stillButton.id = "viewer-render-image";
+stillButton.setAttribute("aria-label", "High quality render");
+stillButton.title = "Render current view as high-quality PNG";
+stillButton.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h3l2-2h6l2 2h3a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V8a1 1 0 0 1 1-1Z"/><circle cx="12" cy="13" r="3.5"/></svg>`;
+// Match the eye/visibility button's actual theme styles, including hover rules
+// via the shared class, and position immediately beside it in the viewer.
+const visibilityButton = document.querySelector("#toggle-viewer-overlays");
+// The eye icon sits at the far RIGHT edge of the viewer, so the camera must
+// be placed to its LEFT (placing it to the right clips it out of view).
+viewer.appendChild(stillButton);
+function syncRenderButtonStyle() {
+  if (!visibilityButton) return;
+  const eye = visibilityButton.getBoundingClientRect();
+  const container = viewer.getBoundingClientRect();
+  if (!eye.width || !eye.height) return;
+  const style = getComputedStyle(visibilityButton);
+  Object.assign(stillButton.style, {
+    position: "absolute",
+    top: `${eye.top - container.top}px`,
+    left: `${eye.left - container.left - eye.width - 8}px`,
+    right: "auto",
+    bottom: "auto",
+    width: `${eye.width}px`,
+    height: `${eye.height}px`,
+    padding: "0",
+    margin: "0",
+    border: style.border,
+    borderRadius: style.borderRadius,
+    background: style.backgroundColor,
+    color: style.color,
+    boxShadow: style.boxShadow,
+    opacity: style.opacity,
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "center",
+    visibility: "visible",
+    pointerEvents: "auto",
+    cursor: "pointer",
+    zIndex: "100",
+    boxSizing: "border-box"
+  });
+  const eyeSvg = visibilityButton.querySelector("svg");
+  const cameraSvg = stillButton.querySelector("svg");
+  if (eyeSvg && cameraSvg) {
+    const icon = eyeSvg.getBoundingClientRect();
+    cameraSvg.style.width = `${icon.width || 18}px`;
+    cameraSvg.style.height = `${icon.height || 18}px`;
+  }
+}
+stillButton.addEventListener("mouseenter", () => { stillButton.style.filter = "brightness(1.15)"; });
+stillButton.addEventListener("mouseleave", () => { stillButton.style.filter = ""; });
+requestAnimationFrame(syncRenderButtonStyle);
+setTimeout(syncRenderButtonStyle, 250);
+window.addEventListener("resize", syncRenderButtonStyle);
+if (typeof ResizeObserver !== "undefined") new ResizeObserver(syncRenderButtonStyle).observe(viewer);
+// Keep the icon in sync with the site's light/dark theme.
+new MutationObserver(syncRenderButtonStyle).observe(document.documentElement, { attributes: true, attributeFilter: ["class", "data-theme"] });
+const stillPanel = document.createElement("div");
+Object.assign(stillPanel.style, {
+  display: "none", position: "fixed", zIndex: "101",
+  width: "min(210px, calc(100vw - 24px))", padding: "14px", boxSizing: "border-box",
+  border: "1px solid rgba(255,255,255,.55)", borderRadius: "20px",
+  background: "rgba(225,230,234,.18)", backdropFilter: "blur(16px) saturate(130%)",
+  webkitBackdropFilter: "blur(16px) saturate(130%)",
+  color: "#202528", font: "13px system-ui, sans-serif",
+  boxShadow: "0 8px 22px rgba(30,35,40,.09)"
+});
+stillPanel.innerHTML = `
+  <div style="font-weight:650;font-size:16px;margin-bottom:10px">Capture</div>
+  <label for="still-resolution" style="display:block;font-size:13px;font-weight:600;margin-bottom:6px">Output resolution</label>
+  <select id="still-resolution" aria-label="Output resolution" style="display:block;width:100%;box-sizing:border-box;padding:10px 12px;border:1px solid rgba(90,100,110,.18);border-radius:12px;background:rgba(255,255,255,.77);color:#202528;font:14px system-ui,sans-serif;margin-bottom:10px">
+    <option value="1920">1080p</option>
+    <option value="3840" selected>4K</option>
+    <option value="7680">8K</option>
+  </select>
+  <label style="display:flex;align-items:center;gap:8px;margin:0 0 10px;font-size:12px;cursor:pointer"><input id="still-masked" type="checkbox" checked style="accent-color:#202528">Also save transparent PNG (car only)</label>
+  <button id="still-export" style="display:block;width:100%;padding:10px;border:1px solid rgba(255,255,255,.25);border-radius:12px;background:#202528;color:#fff;font:600 14px system-ui;cursor:pointer">Capture</button>
+  <div id="still-status" role="status" style="display:none;margin-top:8px;line-height:1.35;color:#4e565c;font-size:11px;overflow-wrap:anywhere" aria-live="polite"></div>
+`;
+document.body.append(stillPanel);
+function positionStillPanel() {
+  if (stillPanel.style.display === "none") return;
+  const buttonRect = stillButton.getBoundingClientRect();
+  const viewerRect = viewer.getBoundingClientRect();
+  // The panel is fixed to the viewport; recalculate from the button on scroll.
+  if (viewerRect.bottom <= 0 || viewerRect.top >= window.innerHeight) {
+    stillPanel.style.display = "none";
+    return;
+  }
+  const panelWidth = stillPanel.offsetWidth;
+  const panelHeight = stillPanel.offsetHeight;
+  const left = Math.max(12, Math.min(buttonRect.right - panelWidth, window.innerWidth - panelWidth - 12));
+  const below = buttonRect.bottom + 10;
+  const above = buttonRect.top - panelHeight - 10;
+  const top = below + panelHeight <= Math.min(window.innerHeight - 12, viewerRect.bottom)
+    ? below : (above >= Math.max(12, viewerRect.top) ? above : Math.max(12, Math.min(below, window.innerHeight - panelHeight - 12)));
+  stillPanel.style.left = `${left}px`;
+  stillPanel.style.top = `${top}px`;
+  stillPanel.style.right = "auto";
+}
+stillButton.addEventListener("click", () => {
+  const isOpening = stillPanel.style.display === "none";
+  stillPanel.style.display = isOpening ? "block" : "none";
+  if (isOpening) positionStillPanel();
+});
+window.addEventListener("scroll", positionStillPanel, { passive: true });
+window.addEventListener("resize", positionStillPanel);
+if (typeof ResizeObserver !== "undefined") new ResizeObserver(positionStillPanel).observe(viewer);
+const stillStatus = stillPanel.querySelector("#still-status");
+const stillExport = stillPanel.querySelector("#still-export");
+new MutationObserver(() => { stillStatus.style.display = stillStatus.textContent.trim() ? "block" : "none"; }).observe(stillStatus, { childList: true, characterData: true, subtree: true });
+
+async function exportHighQualityStill({ longEdge = 3840, masked = false } = {}) {
+  if (exportingStill) return;
+  const vw = Math.max(1, viewer.clientWidth);
+  const vh = Math.max(1, viewer.clientHeight);
+  const aspect = vw / vh;
+  const outputW = Math.round(aspect >= 1 ? longEdge : longEdge * aspect);
+  const outputH = Math.round(aspect >= 1 ? longEdge / aspect : longEdge);
+  const factor = 2; // Always supersample at 2×
+  const renderW = outputW * factor;
+  const renderH = outputH * factor;
+  const maxTexture = renderer.capabilities.maxTextureSize;
+  if (Math.max(renderW, renderH) > maxTexture) {
+    throw new Error(`GPU texture limit is ${maxTexture}px. Choose a lower resolution.`);
+  }
+  if (renderW * renderH > 36000000) {
+    throw new Error("Requested render is too large for safe browser capture. Choose a lower resolution.");
+  }
+  exportingStill = true;
+  const previousAspect = camera.aspect;
+  const previousPixelRatio = renderer.getPixelRatio();
+  const previousSize = renderer.getSize(new THREE.Vector2());
+  const previousComposerRatio = composer._pixelRatio;
+  const previousShadowNeedsUpdate = renderer.shadowMap.needsUpdate;
+  const previousBackground = scene.background;
+  const previousOverrideMaterial = scene.overrideMaterial;
+  const previousAutoShadowUpdate = renderer.shadowMap.autoUpdate;
+  try {
+    stillStatus.textContent = `Rendering ${renderW} × ${renderH}…`;
+    stillExport.disabled = true;
+    // Yield to paint the status before the synchronous GPU work.
+    await new Promise(resolve => requestAnimationFrame(resolve));
+    renderer.setPixelRatio(1);
+    renderer.setSize(renderW, renderH, false);
+    composer.setPixelRatio(1);
+    composer.setSize(renderW, renderH);
+    camera.aspect = outputW / outputH;
+    camera.updateProjectionMatrix();
+    renderer.shadowMap.needsUpdate = true;
+    composer.render();
+    const source = renderer.domElement;
+    let blob;
+    if (factor === 1) {
+      blob = await new Promise(resolve => source.toBlob(resolve, "image/png"));
+    } else {
+      const canvas = document.createElement("canvas");
+      canvas.width = outputW;
+      canvas.height = outputH;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) throw new Error("Unable to create output canvas.");
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+      ctx.drawImage(source, 0, 0, outputW, outputH);
+      blob = await new Promise(resolve => canvas.toBlob(resolve, "image/png"));
+    }
+    if (!blob) throw new Error("PNG encoding failed.");
+    const safeFilenamePart = (value) => String(value || "Unknown")
+      .trim().replace(/[^a-z0-9]+/gi, "-").replace(/^-+|-+$/g, "") || "Unknown";
+    const paintLabel = document.querySelector("#paint-label")?.textContent?.trim() || "White";
+    const viewLabel = activeView === "Custom" ? "Custom-View" : activeView;
+    const basename = `${safeFilenamePart(paintLabel)}-${safeFilenamePart(viewLabel)}`;
+    function downloadPng(png, filename) {
+      const url = URL.createObjectURL(png);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+    }
+    downloadPng(blob, `${basename}.png`);
+
+    if (masked) {
+      if (!dofModel) throw new Error("Car model not ready for transparent capture.");
+      stillStatus.textContent = "Generating car-only transparency mask…";
+      await new Promise(resolve => requestAnimationFrame(resolve));
+      // Render an isolated white silhouette at the same supersampled resolution.
+      // This is more reliable than requesting alpha from a postprocessing composer,
+      // which can discard transparency during GTAO / depth-of-field passes.
+      const hiddenRoots = [];
+      const maskMaterial = new THREE.MeshBasicMaterial({ color: 0xffffff, side: THREE.DoubleSide, toneMapped: false });
+      const maskCanvas = document.createElement("canvas");
+      maskCanvas.width = outputW;
+      maskCanvas.height = outputH;
+      const maskCtx = maskCanvas.getContext("2d", { willReadFrequently: true });
+      if (!maskCtx) throw new Error("Unable to create transparency mask canvas.");
+      try {
+        for (const child of scene.children) {
+          if (child !== dofModel && child.visible) {
+            hiddenRoots.push(child);
+            child.visible = false;
+          }
+        }
+        scene.background = new THREE.Color(0x000000);
+        scene.overrideMaterial = maskMaterial;
+        renderer.shadowMap.autoUpdate = false;
+        renderer.shadowMap.needsUpdate = false;
+        renderer.render(scene, camera);
+        maskCtx.imageSmoothingEnabled = true;
+        maskCtx.imageSmoothingQuality = "high";
+        maskCtx.drawImage(renderer.domElement, 0, 0, outputW, outputH);
+      } finally {
+        for (const child of hiddenRoots) child.visible = true;
+        scene.background = previousBackground;
+        scene.overrideMaterial = previousOverrideMaterial;
+        renderer.shadowMap.autoUpdate = previousAutoShadowUpdate;
+        maskMaterial.dispose();
+      }
+      // Convert the antialiased white silhouette to alpha, then apply it to
+      // the original fully shaded beauty render (including its paint and glass).
+      const pixels = maskCtx.getImageData(0, 0, outputW, outputH);
+      for (let i = 0; i < pixels.data.length; i += 4) {
+        const coverage = Math.max(pixels.data[i], pixels.data[i + 1], pixels.data[i + 2]);
+        pixels.data[i] = pixels.data[i + 1] = pixels.data[i + 2] = 255;
+        pixels.data[i + 3] = coverage;
+      }
+      maskCtx.putImageData(pixels, 0, 0);
+      const transparentCanvas = document.createElement("canvas");
+      transparentCanvas.width = outputW;
+      transparentCanvas.height = outputH;
+      const transparentCtx = transparentCanvas.getContext("2d");
+      if (!transparentCtx) throw new Error("Unable to create transparent PNG canvas.");
+      const beauty = await createImageBitmap(blob);
+      try {
+        transparentCtx.drawImage(beauty, 0, 0);
+      } finally {
+        beauty.close();
+      }
+      transparentCtx.globalCompositeOperation = "destination-in";
+      transparentCtx.drawImage(maskCanvas, 0, 0);
+      const transparentBlob = await new Promise(resolve => transparentCanvas.toBlob(resolve, "image/png"));
+      if (!transparentBlob) throw new Error("Transparent PNG encoding failed.");
+      downloadPng(transparentBlob, `${basename}-Transparent.png`);
+    }
+    stillStatus.textContent = `Saved ${outputW} × ${outputH} ${masked ? "standard and transparent PNGs" : "PNG"}.`;
+  } finally {
+    renderer.setPixelRatio(previousPixelRatio);
+    renderer.setSize(previousSize.x, previousSize.y, false);
+    composer.setPixelRatio(previousComposerRatio);
+    composer.setSize(previousSize.x, previousSize.y);
+    camera.aspect = previousAspect;
+    camera.updateProjectionMatrix();
+    renderer.shadowMap.needsUpdate = previousShadowNeedsUpdate;
+    renderer.shadowMap.autoUpdate = previousAutoShadowUpdate;
+    scene.background = previousBackground;
+    scene.overrideMaterial = previousOverrideMaterial;
+    exportingStill = false;
+    stillExport.disabled = false;
+  }
+}
+window.exportHighQualityStill = exportHighQualityStill;
+stillExport.addEventListener("click", async () => {
+  try {
+    await exportHighQualityStill({
+      longEdge: Number(stillPanel.querySelector("#still-resolution").value),
+      masked: stillPanel.querySelector("#still-masked").checked,
+      supersample: true
+    });
+  } catch (error) {
+    console.error("High-quality export failed:", error);
+    stillStatus.textContent = `Export failed: ${error.message}`;
+  }
+});
+
 // Resize
 new ResizeObserver(() => {
+  if (exportingStill) return;
   const width = viewer.clientWidth;
   const height = viewer.clientHeight;
   if (width <= 0 || height <= 0) return;
@@ -1712,6 +2268,7 @@ new ResizeObserver(() => {
 
 // Render loop
 renderer.setAnimationLoop(() => {
+  if (exportingStill) return;
   const frameTime = performance.now();
   const frameDelta = previousFrameTime === null ? 0 : (frameTime - previousFrameTime) / 1000;
   previousFrameTime = frameTime;
@@ -1752,6 +2309,7 @@ renderer.setAnimationLoop(() => {
   // Keep lighting, transparent blending and output conversion consistent
   // in every view. Only the blur pass changes when DOF is toggled.
   updateDistanceDof(frameTime);
+  localReflections?.update(frameTime);
   composer.render();
   if (modelReadyForReveal) {
     modelReadyForReveal = false;
@@ -1765,4 +2323,7 @@ if (import.meta.hot) import.meta.hot.dispose(() => {
   doorControls?.dispose();
   greenStudio?.dispose();
   loadingScreen.dispose();
+  stillButton.remove();
+  stillPanel.remove();
+  delete window.exportHighQualityStill;
 });

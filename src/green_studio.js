@@ -1,17 +1,17 @@
 import * as THREE from "three";
 
 export const GREEN_STUDIO = "green-studio";
-export const STUDIO_REVISION = "dynamic-studio-white-only";
+export const STUDIO_REVISION = "dynamic-studio-neutral-white-light-test-v4";
 
 // Reference wall palette with a greener floor grade.
 const palette = {
-  wallTopEdge: "#283d34",
-  wallTopCenter: "#506459",
-  wallHorizonEdge: "#798e7b",
-  wallHorizonCenter: "#b6bca6",
-  floorHorizon: "#304e40",
-  floorMiddle: "#829588",
-  floorFront: "#b4beb2",
+  wallTopEdge: "#263c2d",
+  wallTopCenter: "#435e48",
+  wallHorizonEdge: "#718f75",
+  wallHorizonCenter: "#a5bba3",
+  floorHorizon: "#2c4834",
+  floorMiddle: "#66876c",
+  floorFront: "#9bb29c",
 };
 
 // Convert the sampled colors to scene-linear values before OutputPass applies
@@ -35,7 +35,16 @@ function sceneColor(color) {
   return v.applyMatrix3(acesInputInverse).multiplyScalar(0.6).max(new THREE.Vector3());
 }
 
-const forestPaint = new THREE.Color("#234b3a");
+// Option A: muted green-gray wall only. Floor retains its prior Oak Green grade.
+const oakGreenWallPalette = {
+  ...palette,
+  wallTopEdge: "#303b34",
+  wallTopCenter: "#3e463f",
+  wallHorizonEdge: "#5a6860",
+  wallHorizonCenter: "#748178",
+};
+
+const forestPaint = new THREE.Color("#384d3d");
 const forestHsl = forestPaint.getHSL({}, THREE.SRGBColorSpace);
 
 const swatchPalettes = {
@@ -54,6 +63,12 @@ const swatchPalettes = {
     wallHorizonEdge: "#942731", wallHorizonCenter: "#ca5b61",
     floorHorizon: "#59242b", floorMiddle: "#a65a5f", floorFront: "#c99597",
   },
+  0x5697b3: { // Ocean Blue: muted cool-blue sky and coordinated blue-gray floor.
+    // Preserve the existing studio's four-stop backdrop and sharp floor horizon.
+    wallTopEdge: "#24475b", wallTopCenter: "#416b82",
+    wallHorizonEdge: "#83adbd", wallHorizonCenter: "#a6c9d5",
+    floorHorizon: "#365c70", floorMiddle: "#6c98aa", floorFront: "#a1bdc7",
+  },
   0x294c70: { // Ocean Blue: cobalt and steel blue, without teal.
     wallTopEdge: "#152445", wallTopCenter: "#253c65",
     wallHorizonEdge: "#3e5882", wallHorizonCenter: "#879ecc",
@@ -62,7 +77,7 @@ const swatchPalettes = {
 };
 
 function matchPaint(paint) {
-  if (paint == null || paint === forestPaint.getHex()) return palette;
+  if (paint == null || paint === forestPaint.getHex()) return oakGreenWallPalette;
   const authored = swatchPalettes[paint];
   if (authored) {
     const saturation = paint === 0xc9c5bc ? 0.5 : paint === 0x151719 ? 0 : 1;
@@ -84,6 +99,22 @@ function matchPaint(paint) {
   }));
 }
 
+// Derive the floor palette from the SAME wall gradient colors for every paint.
+// This keeps the horizon separation, while preventing independently authored
+// floor colors from drifting toward green/gray when the wall is blue.
+function matchingFloorColors(colors) {
+  const asColor = value => new THREE.Color(value);
+  const topEdge = asColor(colors.wallTopEdge);
+  const topCenter = asColor(colors.wallTopCenter);
+  const horizonEdge = asColor(colors.wallHorizonEdge);
+  const horizonCenter = asColor(colors.wallHorizonCenter);
+  return {
+    floorHorizon: topEdge.clone().lerp(topCenter, 0.26),
+    floorMiddle: topCenter.clone().lerp(horizonEdge, 0.72),
+    floorFront: horizonEdge.clone().lerp(horizonCenter, 0.78),
+  };
+}
+
 function liftStudioWhites(colors) {
   return Object.fromEntries(Object.entries(colors).map(([key, value]) => {
     const { h, s, l } = new THREE.Color(value).getHSL({}, THREE.SRGBColorSpace);
@@ -94,6 +125,18 @@ function liftStudioWhites(colors) {
     return [key, new THREE.Color().setHSL(
       h, s * (1 - 0.38 * weight), THREE.MathUtils.lerp(l, 0.975, 0.72 * weight),
       THREE.SRGBColorSpace,
+    )];
+  }));
+}
+
+// For Original White only: further lighten the dark charcoal stops of the Dynamic
+// studio without changing the brighter gray stops or any other paint palette.
+function lightenWhiteDarkStops(colors) {
+  return Object.fromEntries(Object.entries(colors).map(([key, value]) => {
+    const { h, s, l } = new THREE.Color(value).getHSL({}, THREE.SRGBColorSpace);
+    const darkWeight = 1 - THREE.MathUtils.smoothstep(l, 0.38, 0.72);
+    return [key, new THREE.Color().setHSL(
+      h, s, Math.min(1, l + 0.25 * darkWeight), THREE.SRGBColorSpace,
     )];
   }));
 }
@@ -141,16 +184,14 @@ function softbox(direction, up, width, height, rgb, power) {
 }
 
 function makeLighting() {
-  // Preserve the original softbox luminance and shape, but remove all hue.
-  const neutral = ([r, g, b]) => {
-    const luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    return [luma, luma, luma];
-  };
-  const [fillLevel] = neutral([0.84, 1, 0.91]);
+  // Neutral-light comparison: pure white fill and softboxes. Their positions,
+  // sizes and strengths stay intact, but no hue enters the reflection map.
+  const fillLevel = 1.0;
+  const white = [1, 1, 1];
   const boxes = [
-    softbox([0.08, 1, -0.25], [0, 0, 1], 1.10, 0.42, neutral([0.68, 0.90, 0.80]), 3.8),
-    softbox([-0.55, 0.30, -1], [0, 1, 0], 0.78, 0.32, neutral([1, 0.87, 0.68]), 2.9),
-    softbox([0.90, 0.24, 0.32], [0, 1, 0], 0.50, 0.65, neutral([0.63, 0.86, 0.78]), 1.35),
+    softbox([0.08, 1, -0.25], [0, 0, 1], 1.10, 0.42, white, 3.8),
+    softbox([-0.55, 0.30, -1], [0, 1, 0], 0.78, 0.32, white, 2.9),
+    softbox([0.90, 0.24, 0.32], [0, 1, 0], 0.50, 0.65, white, 1.35),
   ];
   const direction = new THREE.Vector3();
   const color = new THREE.Vector3();
@@ -186,9 +227,9 @@ export function createGreenStudio() {
     polygonOffsetFactor: 1,
     polygonOffsetUnits: 4,
     uniforms: {
-      horizon: { value: sceneColor(palette.floorHorizon) },
-      middle: { value: sceneColor(palette.floorMiddle) },
-      foreground: { value: sceneColor(palette.floorFront) },
+      horizon: { value: sceneColor(matchingFloorColors(palette).floorHorizon) },
+      middle: { value: sceneColor(matchingFloorColors(palette).floorMiddle) },
+      foreground: { value: sceneColor(matchingFloorColors(palette).floorFront) },
       inverseExposure: { value: 1 },
     },
     vertexShader: /* glsl */ `
@@ -227,11 +268,20 @@ export function createGreenStudio() {
       const key = paint == null ? forestPaint.getHex() : new THREE.Color(paint).getHex();
       if (key === lastPaintKey && brightWhite === lastBrightWhite) return;
       const baseColors = matchPaint(key);
-      const colors = brightWhite ? liftStudioWhites(baseColors) : baseColors;
+      const colors = brightWhite ? lightenWhiteDarkStops(liftStudioWhites(baseColors)) : baseColors;
+      // Original White only: gently lift the brightest background stop, without
+      // forcing it to pure white. The matching floor inherits this adjustment.
+      if (brightWhite) {
+        colors.wallHorizonCenter = new THREE.Color(colors.wallHorizonCenter)
+          .lerp(new THREE.Color("#ffffff"), 0.28);
+      }
       makeBackdrop(colors, backdrop);
-      material.uniforms.horizon.value.copy(sceneColor(colors.floorHorizon));
-      material.uniforms.middle.value.copy(sceneColor(colors.floorMiddle));
-      material.uniforms.foreground.value.copy(sceneColor(colors.floorFront));
+      // Match the Oak Green floor to its active wall palette too, rather than
+      // deriving it from the older, more saturated reference-green palette.
+      const floorColors = matchingFloorColors(colors);
+      material.uniforms.horizon.value.copy(sceneColor(floorColors.floorHorizon));
+      material.uniforms.middle.value.copy(sceneColor(floorColors.floorMiddle));
+      material.uniforms.foreground.value.copy(sceneColor(floorColors.floorFront));
       lastPaintKey = key;
       lastBrightWhite = brightWhite;
     },
