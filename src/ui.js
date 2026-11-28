@@ -71,13 +71,10 @@ export function createUI() {
                 <fieldset class="scene-choice">
                   <legend>Background</legend>
                   <div class="background-options">
-                    <button type="button" class="background-tile" data-background="studio" aria-pressed="true">
+                    <button type="button" class="background-tile" data-background="studio" aria-pressed="false">
                       <span class="background-art studio-art" aria-hidden="true"></span><span>Light</span>
                     </button>
-                    <button type="button" class="background-tile" data-background="dark" aria-pressed="false">
-                      <span class="background-art dark-art" aria-hidden="true"></span><span>Dark</span>
-                    </button>
-                    <button type="button" class="background-tile" data-background="green-studio" aria-pressed="false">
+                    <button type="button" class="background-tile" data-background="green-studio" aria-pressed="true">
                       <span class="background-art dynamic-art" aria-hidden="true"></span><span>Dynamic</span>
                     </button>
                   </div>
@@ -199,6 +196,19 @@ export function createUI() {
                 max="2"
                 step="0.05"
                 value="1.25"
+              >
+            </label>
+
+            <label>
+              Dynamic Day crest metallic
+              <output id="crest-metalness-value">30%</output>
+              <input
+                id="crest-metalness"
+                type="range"
+                min="0"
+                max="1"
+                step="0.01"
+                value="0.3"
               >
             </label>
 
@@ -718,7 +728,7 @@ export function createUI() {
 
     button.setAttribute("aria-label", name + " view");
     button.title = name + " view";
-    button.setAttribute("aria-pressed", String(index === 0));
+    button.setAttribute("aria-pressed", String(name === "Overview"));
 
     button.onclick = () => {
       actions.view(name);
@@ -898,8 +908,8 @@ export function createUI() {
   document.querySelector("#reset-view").onclick = () => {
     actions.view("Overview");
 
-    document.querySelectorAll(".view-button").forEach((button, index) => {
-      button.setAttribute("aria-pressed", String(index === 0));
+    document.querySelectorAll(".view-button").forEach((button) => {
+      button.setAttribute("aria-pressed", String(button.getAttribute("aria-label") === "Overview view"));
     });
   };
 
@@ -938,8 +948,8 @@ export function createUI() {
       });
       const night = button.dataset.time === "night";
       for (const [id, value] of Object.entries({
-        brightness: night ? 0.16 : 0.5,
-        exposure: night ? 0.85 : 1.25,
+        brightness: night ? 0.2 : 0.5,
+        exposure: night ? 0.9 : 1.25,
       })) {
         document.getElementById(id).value = value;
         document.getElementById(`${id}-value`).textContent = value.toFixed(2);
@@ -991,6 +1001,13 @@ export function createUI() {
       actions.environment?.(id, value);
     };
   });
+
+  document.querySelector("#crest-metalness").oninput = (event) => {
+    const value = Number(event.target.value);
+    document.querySelector("#crest-metalness-value").textContent =
+      `${Math.round(value * 100)}%`;
+    actions.environment?.("crestMetalness", value);
+  };
 
   document.querySelector("#dof-focus").disabled = true;
   document.querySelector("#dof-autofocus").onchange = (event) => {

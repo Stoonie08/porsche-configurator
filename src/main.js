@@ -90,7 +90,7 @@ function makeSoftDarkHdri(source) {
 
 let greenStudio = null;
 let groundMesh = null;
-let backgroundMode = "studio";
+let backgroundMode = GREEN_STUDIO;
 let timeOfDay = "day";
 let timeVariants = null;
 let timeVariantRoot = null;
@@ -136,7 +136,21 @@ function updateNeutralRimReflections() {
 // Dynamic studio's paint-matched environment. Never change the body clearcoat.
 const neutralDetailMaterials = new Set();
 const reflectiveDetailNames = /(?:^|[_\s.\-])(glass|glazing|window|windshield|windscreen|chrome|polished|mirror|metaltrim|metal_trim|exhaust|tailpipe|badge|emblem)(?:$|[_\s.\-])/i;
+const crestMaterialName = /porschecrest/i;
 const reflectiveDetailExclude = /paint|body|clearcoat|tire|tyre|rubber|lamp|headlight|taillight|lightbar|lens|caliper/i;
+// wheelFill is added before the model, so its four spots lead the scene spot-light list.
+const wheelFillSpotlightCount = 4;
+const wheelFillSpotCall = "RE_Direct( directLight, geometryPosition, geometryNormal, geometryViewDir, geometryClearcoatNormal, material, reflectedLight );";
+const lightsFragmentBegin = THREE.ShaderChunk.lights_fragment_begin;
+const spotLoopStart = lightsFragmentBegin.indexOf("getSpotLightInfo( spotLight, geometryPosition, directLight );");
+const spotDirectCall = lightsFragmentBegin.indexOf(wheelFillSpotCall, spotLoopStart);
+if (spotLoopStart === -1 || spotDirectCall === -1) {
+  throw new Error("Unable to configure crest lighting for the wheel-fill spotlights.");
+}
+const crestLightsFragmentBegin =
+  lightsFragmentBegin.slice(0, spotDirectCall)
+  + `if ( UNROLLED_LOOP_INDEX >= ${wheelFillSpotlightCount} ) { ${wheelFillSpotCall} }`
+  + lightsFragmentBegin.slice(spotDirectCall + wheelFillSpotCall.length);
 function isolateReflectiveDetails(root) {
   if (!root) return;
   root.traverse(object => {
@@ -146,13 +160,28 @@ function isolateReflectiveDetails(root) {
     const replacements = materials.map(material => {
       if (!material?.isMeshStandardMaterial) return material;
       const partName = `${object.name} ${material.name}`;
-      if (!reflectiveDetailNames.test(partName) || reflectiveDetailExclude.test(partName)) return material;
+      if ((!reflectiveDetailNames.test(partName) && !crestMaterialName.test(material.name))
+        || reflectiveDetailExclude.test(partName)) return material;
       if (material.userData?.neutralDetailReflection) {
         neutralDetailMaterials.add(material);
         return material;
       }
       const isolated = material.clone();
       isolated.userData.neutralDetailReflection = true;
+      if (crestMaterialName.test(material.name)) {
+        const originalOnBeforeCompile = isolated.onBeforeCompile;
+        isolated.onBeforeCompile = (shader, renderer) => {
+          originalOnBeforeCompile.call(isolated, shader, renderer);
+          const lightsInclude = "#include <lights_fragment_begin>";
+          if (!shader.fragmentShader.includes(lightsInclude)) {
+            throw new Error("Unable to exclude wheel-fill lights from the Porsche crest.");
+          }
+          shader.fragmentShader = shader.fragmentShader.replace(
+            lightsInclude,
+            crestLightsFragmentBegin,
+          );
+        };
+      }
       neutralDetailMaterials.add(isolated);
       changed = true;
       return isolated;
@@ -168,6 +197,32 @@ function updateNeutralDetailReflections() {
     material.envMap = backgroundMode === GREEN_STUDIO && panorama ? panorama : null;
     material.needsUpdate = true;
   }
+}
+const originalCrestMetalness = new WeakMap();
+const originalCrestEnvMapIntensity = new WeakMap();
+const dynamicCrestEnvMapIntensity = 0.25;
+let dynamicCrestMetalness = 0.3;
+function updateDynamicCrestMetalness() {
+  if (!timeVariantRoot) return;
+  timeVariantRoot.traverse(object => {
+    if (!object.isMesh) return;
+    const materials = Array.isArray(object.material) ? object.material : [object.material];
+    for (const material of materials) {
+      if (!material?.isMeshStandardMaterial || !/porschecrest/i.test(material.name)) continue;
+      if (!originalCrestMetalness.has(material)) {
+        originalCrestMetalness.set(material, material.metalness);
+        originalCrestEnvMapIntensity.set(material, material.envMapIntensity);
+      }
+      const original = originalCrestMetalness.get(material);
+      const dynamicStudio = backgroundMode === GREEN_STUDIO;
+      material.metalness = dynamicStudio
+        ? original * (timeOfDay === "night" ? 1 : dynamicCrestMetalness)
+        : original;
+      material.envMapIntensity = dynamicStudio
+        ? dynamicCrestEnvMapIntensity
+        : originalCrestEnvMapIntensity.get(material);
+    }
+  });
 }
 function refreshTimePaintMaterials() {
   if (!timeVariantRoot) return;
@@ -192,6 +247,7 @@ function refreshTimePaintMaterials() {
 function applyTimeVariant() {
   timeVariants?.apply(timeOfDay);
   if (timeVariants) refreshTimePaintMaterials();
+  updateDynamicCrestMetalness();
 }
 let groundMaterial = null;
 // Floor settings: used both at model load and when switching Day/Night.
@@ -201,7 +257,7 @@ const groundSettings = {
 };
 function applyGroundAppearance() {
   if (!groundMaterial) return;
-  const settings = backgroundMode === "dark"
+  const settings = backgroundMode === "studio" && timeOfDay === "night"
     ? { color: "#292c32", roughness: 0.78 }
     : groundSettings[timeOfDay === "night" ? "night" : "day"];
   groundMaterial.color.set(settings.color);
@@ -464,7 +520,9 @@ renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.25;
 
 renderer.shadowMap.enabled = true;
-renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+// PCFSoftShadowMap is removed in recent Three.js releases and falls back to
+// PCF, which can produce inconsistent ground sampling in extreme camera angles.
+renderer.shadowMap.type = THREE.PCFShadowMap;
 // Refresh shadow maps during normal rendering to avoid stale shadows.
 renderer.shadowMap.autoUpdate = true;
 renderer.shadowMap.needsUpdate = true;
@@ -800,7 +858,8 @@ sun.shadow.camera.bottom = -4;
 sun.shadow.camera.near = 0.1;
 sun.shadow.camera.far = 20;
 sun.shadow.camera.updateProjectionMatrix();
-sun.shadow.normalBias = 0.005;
+sun.shadow.normalBias = 0.012;
+sun.shadow.bias = -0.0001;
 
 scene.add(sun);
 scene.add(sun.target);
@@ -818,7 +877,11 @@ function syncStudioPaint() {
 }
 
 function updateGreenExposure() {
-  scene.backgroundIntensity = greenStudio.updateExposure(renderer.toneMappingExposure);
+  const nightBrightness = timeOfDay === "night" ? 0.4 : 1;
+  scene.backgroundIntensity = greenStudio.updateExposure(
+    renderer.toneMappingExposure,
+    nightBrightness,
+  );
 }
 
 // Local wheel fill for Dynamic. Car is normalized to four scene units.
@@ -864,14 +927,16 @@ function applyStudioPreset() {
   // Local probes remain enabled; Dynamic captures exclude the tinted studio surfaces.
   localReflections?.setEnabled(true);
   localReflections?.refresh();
-  wheelFill.visible = backgroundMode === GREEN_STUDIO || backgroundMode === "studio";
   const night = timeOfDay === "night";
+  wheelFill.visible = !night && (backgroundMode === GREEN_STUDIO || backgroundMode === "studio");
   const green = backgroundMode === GREEN_STUDIO;
+  updateDynamicCrestMetalness();
+  const darkStudio = backgroundMode === "studio" && night;
   // Dynamic-only shadow acne correction: retain real-time shadows, but offset
   // shadow lookups away from curved bodywork to avoid repeating stripe artifacts.
   // Restore the original settings in Light and other studio modes.
-  sun.shadow.normalBias = green ? 0.025 : 0.005;
-  sun.shadow.bias = green ? -0.00005 : 0;
+  sun.shadow.normalBias = green ? 0.025 : 0.012;
+  sun.shadow.bias = green ? -0.00005 : -0.0001;
   wheelFill.traverse((object) => {
     if (!object.isLight || !object.shadow) return;
     object.shadow.normalBias = green ? 0.012 : 0.0003;
@@ -889,14 +954,12 @@ function applyStudioPreset() {
     updateGreenExposure();
   } else {
     delete renderer.domElement.dataset.dynamicStudio;
-    const studioColor = night ? (backgroundMode === "studio" ? "#b2b2b2" : "#363d48") : "#d7dddf";
-    const darkStudio = backgroundMode === "dark";
+    const studioColor = night ? "#b2b2b2" : "#d7dddf";
     scene.background = new THREE.Color(darkStudio ? "#191c22" : studioColor);
     scene.environment = darkStudio ? (darkBlurredPanorama ?? panorama) : panorama;
     scene.backgroundIntensity = darkStudio ? 0.08 : (night ? 0.12 : 0.3);
-    // Dark mode retains the HDRI reflections but dims the environment and key light.
-    // Do not change the global day/night selection when switching studio backgrounds.
-    scene.environmentIntensity = darkStudio ? 0.18 : (night ? 0.16 : 0.5);
+    // Night mode uses the darkened HDRI only for the Light studio.
+    scene.environmentIntensity = night ? 0.2 : 0.5;
     sun.intensity = darkStudio ? (night ? 0 : 0.55) : (night ? 0 : 3);
   }
   if (groundMesh) {
@@ -1253,19 +1316,14 @@ ui.connect({
     if (key === "background" || key === "timeOfDay") {
       if (key === "background") backgroundMode = value;
       else {
-        const changingTime = value !== timeOfDay;
         timeOfDay = value;
         headlightBloom.enabled = timeOfDay === "night" && headlightBloomSettings.enabled;
-        if (changingTime) {
-          backgroundMode = timeOfDay === "night" ? "dark" : "studio";
-          ui.syncBackground(backgroundMode);
-        }
         applyTimeVariant();
       }
       const night = timeOfDay === "night";
       if (key === "timeOfDay") {
-        scene.environmentIntensity = night ? 0.16 : 0.5;
-        renderer.toneMappingExposure = night ? 0.85 : 1.25;
+        scene.environmentIntensity = night ? 0.2 : 0.5;
+        renderer.toneMappingExposure = night ? 0.9 : 1.25;
       }
       applyStudioPreset();
     }
@@ -1279,6 +1337,11 @@ ui.connect({
       renderer.toneMappingExposure = value;
       localReflections?.refresh();
       if (backgroundMode === GREEN_STUDIO) updateGreenExposure();
+    }
+
+    if (key === "crestMetalness") {
+      dynamicCrestMetalness = THREE.MathUtils.clamp(value, 0, 1);
+      updateDynamicCrestMetalness();
     }
 
     if (key === "rotation") {
@@ -1419,6 +1482,9 @@ loader.load(
         footprint.z * baseShadowSettings.size,
       ),
       new THREE.ShaderMaterial({
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -4,
         uniforms: {
           opacity: { value: baseShadowSettings.opacity },
           fadeStart: { value: baseShadowSettings.fadeStart },
@@ -1446,7 +1512,7 @@ loader.load(
       }),
     );
     baseShadowPlane.rotation.x = -Math.PI / 2;
-    baseShadowPlane.position.set(footprintCenter.x, groundY + 0.0005, footprintCenter.z);
+    baseShadowPlane.position.set(footprintCenter.x, groundY + 0.0015, footprintCenter.z);
     baseShadowPlane.renderOrder = -2;
     scene.add(baseShadowPlane);
 
@@ -1749,6 +1815,9 @@ loader.load(
     const contactShadow = new THREE.Mesh(
       new THREE.PlaneGeometry(shadowSize, shadowSize),
       new THREE.ShaderMaterial({
+        polygonOffset: true,
+        polygonOffsetFactor: -1,
+        polygonOffsetUnits: -4,
         uniforms: {
           shadowTexture: {
             value: contactTarget.texture,
@@ -1818,7 +1887,7 @@ loader.load(
     );
 
     contactShadow.rotation.x = -Math.PI / 2;
-    contactShadow.position.y = groundY + 0.001;
+    contactShadow.position.y = groundY + 0.003;
 
     ground.renderOrder = -3;
     contactShadow.renderOrder = -1;

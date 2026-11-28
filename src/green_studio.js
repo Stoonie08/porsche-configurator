@@ -225,7 +225,7 @@ export function createGreenStudio() {
     // this opaque floor. Bias only its depth to keep them visible at grazing angles.
     polygonOffset: true,
     polygonOffsetFactor: 1,
-    polygonOffsetUnits: 4,
+    polygonOffsetUnits: 16,
     uniforms: {
       horizon: { value: sceneColor(matchingFloorColors(palette).floorHorizon) },
       middle: { value: sceneColor(matchingFloorColors(palette).floorMiddle) },
@@ -285,8 +285,8 @@ export function createGreenStudio() {
       lastPaintKey = key;
       lastBrightWhite = brightWhite;
     },
-    updateExposure(exposure) {
-      material.uniforms.inverseExposure.value = 1 / Math.max(0.001, exposure);
+    updateExposure(exposure, brightness = 1) {
+      material.uniforms.inverseExposure.value = brightness / Math.max(0.001, exposure);
       return material.uniforms.inverseExposure.value;
     },
     dispose() {
