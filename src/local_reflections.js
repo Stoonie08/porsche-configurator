@@ -7,7 +7,9 @@ export function createLocalReflections(renderer, scene, model, bounds, options =
     for (const material of (Array.isArray(object.material) ? object.material : [object.material])) {
       if (!material?.isMeshStandardMaterial) continue;
       const name = `${object.name} ${material.name}`;
-      if (!/chrom|rotor|discs|wheel|rim/i.test(name) || /tire|tyre|rubber|caliper/i.test(name)) continue;
+      // The single off-center probe biases brake-rotor reflections toward one side.
+      if (!/chrom|rotor|discs|wheel|rim/i.test(name)
+        || /tire|tyre|rubber|brake|caliper|rotor|disc|disk/i.test(name)) continue;
       if (!materials.has(material)) materials.set(material, {
         envMap: material.envMap, intensity: material.envMapIntensity,
         rotation: material.envMapRotation?.clone(),

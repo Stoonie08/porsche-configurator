@@ -115,12 +115,17 @@ export function createUI() {
 
         <p class="viewer-caption">
           Drag to rotate <span>·</span>
-          Scroll to zoom <span>·</span>
-          Right-drag to pan
+          Scroll to zoom
         </p>
 
         <details id="dev-panel" hidden>
-          <summary>Camera developer controls</summary>
+          <summary
+            title="Drag to move. Use Alt + arrow keys to reposition."
+            aria-keyshortcuts="Alt+ArrowLeft Alt+ArrowRight Alt+ArrowUp Alt+ArrowDown"
+          >
+            Camera developer controls
+            <span class="dev-panel-drag-hint" aria-hidden="true">DRAG TO MOVE</span>
+          </summary>
 
           <div class="dev-content">
             <label>
@@ -142,6 +147,11 @@ export function createUI() {
                 max="80"
                 value="50"
               >
+            </label>
+
+            <label>
+              <input id="tire-view-pan" type="checkbox">
+              Enable panning in Tire view
             </label>
 
             <button id="capture-view" disabled>
@@ -176,13 +186,13 @@ export function createUI() {
 
             <label>
               Environment rotation
-              <output id="rotation-value">184°</output>
+              <output id="rotation-value">180°</output>
               <input
                 id="rotation"
                 type="range"
                 min="0"
                 max="360"
-                value="184"
+                value="180"
               >
             </label>
 
@@ -264,7 +274,7 @@ export function createUI() {
               </label>
 
               <p class="note">
-                Zoom closer for blur; pull back for a sharp full-car view. Disable autofocus to use manual focus.
+                Zoom closer for blur; Tire view boosts the effect while autofocus keeps the crest sharp.
               </p>
             </fieldset>
                 </div>
@@ -305,8 +315,8 @@ export function createUI() {
           <div id="wheel-options" class="cards"></div>
 
           <p class="note">
-            Images preview each wheel option.
-            Selecting an option does not change the 3D wheels yet.
+            Standard, Lightweight, and Exclusive options switch the 3D wheels
+            using their matching geometry in the GLB.
           </p>
         </details>
 
@@ -346,8 +356,8 @@ export function createUI() {
       <dl id="dialog-selection"></dl>
 
       <p class="note">
-        Wheel and seat alternatives record your selections only;
-        previews are not available yet.
+        Seat alternatives are recorded as selections only; their geometry is
+        not in the GLB yet.
       </p>
     </dialog>
   `;
@@ -401,6 +411,8 @@ export function createUI() {
 
   let actions = {};
   let ready = false;
+  let tireViewPanEnabled = false;
+  let navigationHasDoors = false;
   let views = [];
 
   // Restore locally saved cameras.
@@ -629,14 +641,13 @@ export function createUI() {
   }
 
   // Wheel images: keep file names and requested display order together.
-  const wheelFiles = [
-    "Standard_Option.png",
-    "Lightweaight_Option.png",
-    "Esclusive_Option.png",
+  const wheelOptions = [
+    { file: "Standard_Option.png", name: "Standard Option" },
+    { file: "Lightweaight_Option.png", name: "Lightweight Option" },
+    { file: "Esclusive_Option.png", name: "Exclusive Option" },
   ];
 
-  wheelFiles.forEach((file) => {
-    const name = file.replace(/\.png$/i, "").replaceAll("_", " ");
+  wheelOptions.forEach(({ file, name }) => {
     const button = document.createElement("button");
     button.type = "button";
     button.className = "option-card wheel-card";
@@ -655,6 +666,7 @@ export function createUI() {
     button.append(image, label);
     button.onclick = () => {
       state.wheels = name;
+      actions.wheels?.(name);
       refresh();
     };
     document.querySelector("#wheel-options").append(button);
@@ -885,7 +897,7 @@ export function createUI() {
       {
         version: 1,
         selections: state,
-        placeholderCategories: ["wheels", "seats"],
+        placeholderCategories: ["seats"],
       },
       "porsche-configuration.json",
     );
@@ -897,6 +909,7 @@ export function createUI() {
       wheels: "Standard Option",
       seats: "Original seats",
     });
+    actions.wheels?.("Standard Option");
 
     if (ready) {
       actions.paint(null);
@@ -1052,8 +1065,83 @@ export function createUI() {
   if (import.meta.env.DEV) {
     const eye = document.querySelector("#toggle-admin-tools");
     const devPanel = document.querySelector("#dev-panel");
+    document.body.append(devPanel);
+    const devPanelHeader = devPanel.querySelector(":scope > summary");
     const cameraToolsButton = document.querySelector("#toggle-camera-tools");
     const themeControl = document.querySelector("#admin-theme-control");
+    let panelDrag = null;
+    let suppressPanelToggle = false;
+    const positionDevPanel = (left, top) => {
+      const bounds = devPanel.getBoundingClientRect();
+      const margin = 8;
+      const maxLeft = Math.max(margin, window.innerWidth - bounds.width - margin);
+      const maxTop = Math.max(margin, window.innerHeight - bounds.height - margin);
+      devPanel.style.left = `${Math.round(Math.max(margin, Math.min(maxLeft, left)))}px`;
+      devPanel.style.top = `${Math.round(Math.max(margin, Math.min(maxTop, top)))}px`;
+      devPanel.style.right = "auto";
+      devPanel.style.bottom = "auto";
+    };
+    devPanelHeader.addEventListener("pointerdown", (event) => {
+      if (!event.isPrimary || event.button !== 0) return;
+      const bounds = devPanel.getBoundingClientRect();
+      panelDrag = {
+        pointerId: event.pointerId,
+        startX: event.clientX,
+        startY: event.clientY,
+        left: bounds.left,
+        top: bounds.top,
+        moved: false,
+      };
+      devPanelHeader.setPointerCapture(event.pointerId);
+    });
+    devPanelHeader.addEventListener("pointermove", (event) => {
+      if (!panelDrag || panelDrag.pointerId !== event.pointerId) return;
+      const dx = event.clientX - panelDrag.startX;
+      const dy = event.clientY - panelDrag.startY;
+      if (!panelDrag.moved && Math.hypot(dx, dy) < 4) return;
+      panelDrag.moved = true;
+      event.preventDefault();
+      positionDevPanel(panelDrag.left + dx, panelDrag.top + dy);
+    });
+    const finishPanelDrag = (event) => {
+      if (!panelDrag || panelDrag.pointerId !== event.pointerId) return;
+      const moved = panelDrag.moved;
+      if (devPanelHeader.hasPointerCapture(event.pointerId)) {
+        devPanelHeader.releasePointerCapture(event.pointerId);
+      }
+      panelDrag = null;
+      if (moved) {
+        suppressPanelToggle = true;
+        window.setTimeout(() => { suppressPanelToggle = false; }, 0);
+      }
+    };
+    devPanelHeader.addEventListener("pointerup", finishPanelDrag);
+    devPanelHeader.addEventListener("pointercancel", finishPanelDrag);
+    devPanelHeader.addEventListener("click", (event) => {
+      if (!suppressPanelToggle) return;
+      event.preventDefault();
+      event.stopPropagation();
+      suppressPanelToggle = false;
+    });
+    devPanelHeader.addEventListener("keydown", (event) => {
+      if (!event.altKey) return;
+      const movement = {
+        ArrowLeft: [-24, 0],
+        ArrowRight: [24, 0],
+        ArrowUp: [0, -24],
+        ArrowDown: [0, 24],
+      }[event.key];
+      if (!movement) return;
+      event.preventDefault();
+      const bounds = devPanel.getBoundingClientRect();
+      positionDevPanel(bounds.left + movement[0], bounds.top + movement[1]);
+    });
+    window.addEventListener("resize", () => {
+      if (!devPanel.hidden && devPanel.style.left) {
+        const bounds = devPanel.getBoundingClientRect();
+        positionDevPanel(bounds.left, bounds.top);
+      }
+    });
     const applyMode = (admin) => {
       themeControl.hidden = !admin;
       eye.setAttribute("aria-pressed", String(admin));
@@ -1093,6 +1181,12 @@ export function createUI() {
 
     document.querySelector("#fov-value").textContent = `${value}°`;
     actions.fov?.(value);
+  };
+
+  document.querySelector("#tire-view-pan").onchange = (event) => {
+    tireViewPanEnabled = event.target.checked;
+    actions.tireViewPan?.(tireViewPanEnabled);
+    showNavigationTip();
   };
 
   document.querySelector("#capture-view").onclick = () => {
@@ -1167,16 +1261,19 @@ export function createUI() {
 
   let tipTimer;
   let tipHideTimer;
-  function showNavigationTip(hasDoors = false) {
+  function showNavigationTip(hasDoors = navigationHasDoors) {
     clearTimeout(tipTimer);
     clearTimeout(tipHideTimer);
+    navigationHasDoors = hasDoors;
     const touch = window.matchMedia("(any-pointer: coarse)").matches;
-    const text = touch
-      ? "Swipe to rotate • Pinch to zoom • Two-finger drag to pan in Tire view"
-      : "Drag to rotate • Scroll to zoom • Right-drag to pan in Tire view";
-    const message = text + (hasDoors
-      ? (touch ? " • Tap a door icon to open/close" : " • Click a door icon to open/close")
-      : "");
+    const text = touch ? "Swipe to rotate • Pinch to zoom" : "Drag to rotate • Scroll to zoom";
+    const panTip = tireViewPanEnabled
+      ? (touch ? "Two-finger drag to pan in Tire view" : "Right-drag to pan in Tire view")
+      : "";
+    const doorTip = hasDoors
+      ? (touch ? "Tap a door icon to open/close" : "Click a door icon to open/close")
+      : "";
+    const message = [text, panTip, doorTip].filter(Boolean).join(" • ");
     const tips = [...document.querySelectorAll("#status, .viewer-caption")];
     const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     for (const tip of tips) {
