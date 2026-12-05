@@ -1,6 +1,10 @@
 import { expect, test } from "@playwright/test";
 
 test("a failed PNG encode restores the viewer and allows a retry", async ({ page }) => {
+  test.setTimeout(300_000);
+  // Software WebGL on CI can take over 15 seconds to render a capture.
+  const captureTimeout = 120_000;
+
   await page.goto("/porsche-configurator/");
   await expect(page.locator('.swatch[aria-label="Chalk"]')).toBeEnabled({ timeout: 180_000 });
 
@@ -21,12 +25,12 @@ test("a failed PNG encode restores the viewer and allows a retry", async ({ page
   await captureButton.click();
 
   const status = page.locator("#still-status");
-  await expect(status).toContainText("Export failed: PNG encoding failed.");
+  await expect(status).toContainText("Export failed: PNG encoding failed.", { timeout: captureTimeout });
   await expect(captureButton).toBeEnabled();
   await expect.poll(() => canvas.evaluate(({ width, height }) => ({ width, height })))
     .toEqual(originalSize);
 
-  const retryDownload = page.waitForEvent("download");
+  const retryDownload = page.waitForEvent("download", { timeout: captureTimeout });
   await captureButton.click();
   const download = await retryDownload;
   expect(download.suggestedFilename()).toMatch(/-Overview\.png$/);
