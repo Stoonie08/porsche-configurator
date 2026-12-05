@@ -1,6 +1,8 @@
 import { createLocalReflections } from "./local_reflections.js";
 let localReflections = null;
-import { createGreenStudio, GREEN_STUDIO, STUDIO_REVISION } from "./green_studio.js";
+import {
+  createGreenStudio, DYNAMIC_HDR_MARK_DEFAULTS, GREEN_STUDIO, STUDIO_REVISION,
+} from "./green_studio.js";
 import { createTimeVariants } from "./time_variants.js";
 import * as THREE from "three";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
@@ -13,6 +15,7 @@ import { UnrealBloomPass } from "three/addons/postprocessing/UnrealBloomPass.js"
 import { OutputPass } from "three/addons/postprocessing/OutputPass.js";
 import { createUI } from "./ui.js";
 import { createDoorControls } from "./door_controls.js";
+import { createStillExportController } from "./still_export.js";
 import { HDRLoader } from "three/addons/loaders/HDRLoader.js";
 
 import { createLoadingScreen } from "./loading-screen.js";
@@ -28,9 +31,9 @@ let doorControls = null;
 let previousFrameTime = null;
 
 let panorama = null;
+let symmetricPanorama = null;
 let darkBlurredPanorama = null;
-// A separate, low-frequency HDRI for Dark studio. The original HDRI stays
-// untouched for Light/Dynamic and for the neutral reflection materials.
+// A separate, low-frequency HDRI for Dark studio, based on the symmetric map.
 function makeSoftDarkHdri(source) {
   const image = source?.image;
   const data = image?.data;
@@ -88,12 +91,161 @@ function makeSoftDarkHdri(source) {
   return texture;
 }
 
+function makeSymmetricHdri(source, rotation) {
+  const image = source?.image;
+  const data = image?.data;
+  const width = image?.width;
+  const height = image?.height;
+  if (!data || !width || !height) return null;
+  const channels = data.length / (width * height);
+  if (channels !== 3 && channels !== 4) return null;
+  const half = source.type === THREE.HalfFloatType;
+  const read = index => half ? THREE.DataUtils.fromHalfFloat(data[index]) : data[index];
+  const normal = new THREE.Vector3(1, 0, 0).applyEuler(rotation).normalize();
+  const pixels = new Uint16Array(width * height * 4);
+
+  for (let y = 0; y < height; y++) {
+    const latitude = ((y + 0.5) / height - 0.5) * Math.PI;
+    const latitudeCos = Math.cos(latitude);
+    const latitudeSin = Math.sin(latitude);
+    for (let x = 0; x < width; x++) {
+      const longitude = ((x + 0.5) / width - 0.5) * Math.PI * 2;
+      const directionX = latitudeCos * Math.cos(longitude);
+      const directionY = latitudeSin;
+      const directionZ = latitudeCos * Math.sin(longitude);
+      const projection = 2 * (
+        directionX * normal.x
+        + directionY * normal.y
+        + directionZ * normal.z
+      );
+      const mirroredXDirection = directionX - projection * normal.x;
+      const mirroredYDirection = directionY - projection * normal.y;
+      const mirroredZDirection = directionZ - projection * normal.z;
+      const mirroredU = (Math.atan2(mirroredZDirection, mirroredXDirection) / (Math.PI * 2) + 1.5) % 1;
+      const mirroredV = THREE.MathUtils.clamp(
+        Math.asin(THREE.MathUtils.clamp(mirroredYDirection, -1, 1)) / Math.PI + 0.5,
+        0,
+        1 - Number.EPSILON,
+      );
+      const mirroredX = Math.floor(mirroredU * width);
+      const mirroredY = Math.floor(mirroredV * height);
+      const sourceIndex = ((height - 1 - y) * width + x) * channels;
+      const mirroredIndex = ((height - 1 - mirroredY) * width + mirroredX) * channels;
+      const targetIndex = (y * width + x) * 4;
+      for (let channel = 0; channel < 3; channel++) {
+        pixels[targetIndex + channel] = THREE.DataUtils.toHalfFloat(
+          (read(sourceIndex + channel) + read(mirroredIndex + channel)) * 0.5,
+        );
+      }
+      pixels[targetIndex + 3] = THREE.DataUtils.toHalfFloat(1);
+    }
+  }
+
+  const texture = new THREE.DataTexture(pixels, width, height, THREE.RGBAFormat, THREE.HalfFloatType);
+  texture.mapping = THREE.EquirectangularReflectionMapping;
+  texture.colorSpace = source.colorSpace;
+  texture.wrapS = THREE.RepeatWrapping;
+  texture.minFilter = THREE.LinearFilter;
+  texture.magFilter = THREE.LinearFilter;
+  texture.needsUpdate = true;
+  return texture;
+}
+
+function refreshLightStudioPanoramas() {
+  if (!panorama) return;
+  const nextSymmetric = makeSymmetricHdri(panorama, scene.environmentRotation);
+  const nextDark = makeSoftDarkHdri(nextSymmetric ?? panorama);
+  const previousSymmetric = symmetricPanorama;
+  const previousDark = darkBlurredPanorama;
+  symmetricPanorama = nextSymmetric;
+  darkBlurredPanorama = nextDark;
+  if (backgroundMode !== GREEN_STUDIO) applyStudioPreset();
+  previousSymmetric?.dispose();
+  previousDark?.dispose();
+}
+
 let greenStudio = null;
 let groundMesh = null;
 let backgroundMode = GREEN_STUDIO;
+const dynamicHdrMarksStorageKey = "porsche-configurator-dynamic-hdr-marks-v1";
+const dynamicHdrMarkBounds = {
+  u: { min: 0, max: 1 },
+  v: { min: 0, max: 1 },
+  width: { min: 0.001, max: 0.15 },
+  height: { min: 0.01, max: 0.45 },
+  strength: { min: 0, max: 1 },
+  blur: { min: 0, max: 1 },
+};
+function copyDefaultDynamicHdrMarks() {
+  return Object.fromEntries(Object.entries(DYNAMIC_HDR_MARK_DEFAULTS).map(
+    ([name, mark]) => [name, { ...mark }],
+  ));
+}
+function readDynamicHdrMarks() {
+  let saved;
+  try {
+    saved = localStorage.getItem(dynamicHdrMarksStorageKey);
+  } catch (error) {
+    console.warn("Could not read saved Dynamic HDR mark edits.", error);
+    return copyDefaultDynamicHdrMarks();
+  }
+  if (saved === null) return copyDefaultDynamicHdrMarks();
+  try {
+    const parsed = JSON.parse(saved);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new TypeError("Saved Dynamic HDR marks must be an object.");
+    }
+    const marks = copyDefaultDynamicHdrMarks();
+    let invalidValue = false;
+    for (const [name] of Object.entries(DYNAMIC_HDR_MARK_DEFAULTS)) {
+      const savedMark = parsed[name];
+      if (savedMark === undefined) continue;
+      if (!savedMark || typeof savedMark !== "object" || Array.isArray(savedMark)) {
+        invalidValue = true;
+        continue;
+      }
+      for (const [field, { min, max }] of Object.entries(dynamicHdrMarkBounds)) {
+        if (!(field in savedMark)) continue;
+        const value = savedMark[field];
+        if (typeof value !== "number" || !Number.isFinite(value) || value < min || value > max) {
+          invalidValue = true;
+          continue;
+        }
+        marks[name][field] = value;
+      }
+    }
+    if (invalidValue) console.warn("Ignored invalid saved Dynamic HDR mark values.");
+    return marks;
+  } catch (error) {
+    console.warn("Could not parse saved Dynamic HDR mark edits.", error);
+    return copyDefaultDynamicHdrMarks();
+  }
+}
+let dynamicHdrMarks = readDynamicHdrMarks();
 let timeOfDay = "day";
 let timeVariants = null;
 let timeVariantRoot = null;
+let wireframeEnabled = false;
+const originalWireframeByMaterial = new WeakMap();
+function applyModelWireframe() {
+  if (!timeVariantRoot) return;
+  timeVariantRoot.traverse(object => {
+    if (!object.isMesh) return;
+    const materials = Array.isArray(object.material) ? object.material : [object.material];
+    for (const material of materials) {
+      if (!material || typeof material.wireframe !== "boolean") continue;
+      if (!originalWireframeByMaterial.has(material)) {
+        originalWireframeByMaterial.set(material, material.wireframe);
+      }
+      const next = wireframeEnabled || originalWireframeByMaterial.get(material);
+      if (material.wireframe === next) continue;
+      material.wireframe = next;
+      material.needsUpdate = true;
+    }
+  });
+}
+let wheelVariantController = null;
+let selectedWheelOption = "Standard Option";
 let selectedPaintColor = null;
 const originalPaintColors = new WeakMap();
 // Keep metallic wheel/rim reflections neutral when Dynamic colors its studio lighting.
@@ -110,7 +262,8 @@ function isolateRimMaterials(root) {
     const replacements = materials.map((material) => {
       if (!material || !material.isMeshStandardMaterial) return material;
       const part = `${object.name} ${material.name}`;
-      if (!rimPartPattern.test(part) || rimExcludePattern.test(part)) return material;
+      const normalizedPart = part.replace(/([a-z0-9])([A-Z])/g, "$1_$2");
+      if (!rimPartPattern.test(normalizedPart) || rimExcludePattern.test(part)) return material;
       if (material.userData?.neutralDynamicRim) {
         neutralRimMaterials.add(material);
         return material;
@@ -224,6 +377,47 @@ function updateDynamicCrestMetalness() {
     }
   });
 }
+function createWheelVariantController(root) {
+  const wheelPrefixes = ["FL", "FR", "BL", "BR"];
+  const standardParts = [];
+  for (const prefix of wheelPrefixes) {
+    for (const suffix of ["rim_geo", "rimChrome_geo", "airValve_geo"]) {
+      const part = root.getObjectByName(`${prefix}_${suffix}`);
+      if (!part) throw new Error(`Missing wheel geometry in Porsche GLB: ${prefix}_${suffix}`);
+      standardParts.push(part);
+    }
+    for (const suffix of ["rimOption02_grp", "rimOption02_geo", "rimOption03_grp", "rimOption03_geo"]) {
+      if (!root.getObjectByName(`${prefix}_${suffix}`)) {
+        throw new Error(`Missing wheel-option geometry in Porsche GLB: ${prefix}_${suffix}`);
+      }
+    }
+  }
+  const collectOptionParts = option => {
+    const parts = [];
+    const pattern = new RegExp(`^(FL|FR|BL|BR)_(?:rim|airValve).*Option0${option}`);
+    root.traverse(object => {
+      if (pattern.test(object.name)) parts.push(object);
+    });
+    if (!parts.length) throw new Error(`Missing Option ${option} wheel geometry in Porsche GLB.`);
+    return parts;
+  };
+  const lightweightParts = collectOptionParts(2);
+  const exclusiveParts = collectOptionParts(3);
+  const optionParts = [...lightweightParts, ...exclusiveParts];
+  return {
+    apply(option) {
+      if (!["Standard Option", "Lightweight Option", "Exclusive Option"].includes(option)) {
+        throw new Error(`Unknown GLB wheel option: ${option}`);
+      }
+      const activeParts = option === "Standard Option"
+        ? standardParts
+        : option === "Lightweight Option" ? lightweightParts : exclusiveParts;
+      for (const part of [...standardParts, ...optionParts]) part.visible = false;
+      for (const part of activeParts) part.visible = true;
+      localReflections?.refresh();
+    },
+  };
+}
 function refreshTimePaintMaterials() {
   if (!timeVariantRoot) return;
   paintMaterials.length = 0;
@@ -242,10 +436,12 @@ function refreshTimePaintMaterials() {
   });
   isolateRimMaterials(timeVariantRoot);
   isolateReflectiveDetails(timeVariantRoot);
+  applyModelWireframe();
   syncStudioPaint();
 }
 function applyTimeVariant() {
   timeVariants?.apply(timeOfDay);
+  wheelVariantController?.apply(selectedWheelOption);
   if (timeVariants) refreshTimePaintMaterials();
   updateDynamicCrestMetalness();
 }
@@ -381,10 +577,24 @@ const interiorPresets = {
   }
 };
 
+const tireViewNavigation = {
+  rotationRangeDegrees: 52,
+  rotationResistance: 2.5,
+  rotationOvershootDegrees: 12,
+  rotationReturnDuration: 240,
+  minZoomRatio: 0.72,
+  maxZoomRatio: 1.4,
+};
+let tireOrbitBoundary = null;
+
 function setNavigationLimits(view = capture()) {
   navigationInterior = Boolean(view.interior);
   const tire = activeView === "Tire" && !navigationInterior;
-  controls.enablePan = false; // Keep the orbit pivot centered.
+  const panInTireView = tire && tireViewPanEnabled;
+  controls.enableRotate = true;
+  controls.enablePan = panInTireView;
+  controls.screenSpacePanning = panInTireView;
+  if (!tire) tireOrbitBoundary?.clear();
   const distance = new THREE.Vector3(...view.position)
     .distanceTo(new THREE.Vector3(...view.target));
   if (navigationInterior) {
@@ -409,9 +619,18 @@ function setNavigationLimits(view = capture()) {
   controls.maxAzimuthAngle = Infinity;
   controls.minPolarAngle = 0;
   controls.maxPolarAngle = Math.PI;
+  if (tire) {
+    const offset = new THREE.Vector3(...view.position).sub(new THREE.Vector3(...view.target));
+    tireOrbitBoundary?.setCenter(new THREE.Spherical().setFromVector3(offset).theta);
+    controls.minDistance = Math.max(camera.near * 2, distance * tireViewNavigation.minZoomRatio);
+    controls.maxDistance = Math.max(
+      controls.minDistance,
+      distance * tireViewNavigation.maxZoomRatio,
+    );
+    return;
+  }
   controls.maxDistance = exteriorMaxDistance;
-  controls.minDistance = tire ? closeupMinDistance
-    : Math.max(
+  controls.minDistance = Math.max(
     closeupMinDistance,
     distance * (activeView === "Top" ? 0.35 : fullCarZoomRatio)
   );
@@ -467,7 +686,7 @@ function fitView(view, aspect = camera.aspect) {
 }
 
 function centeredTireView(view) {
-  if (activeView !== "Tire" || view.interior) return view;
+  if (activeView !== "Tire" || view.interior || view.preserveTarget) return view;
   const center = framingBounds
     ? framingBounds.getCenter(new THREE.Vector3()).toArray() : [0, 0, 0];
   const target = new THREE.Vector3(...center);
@@ -494,7 +713,9 @@ function applyView(view) {
 const scene = new THREE.Scene();
 scene.background = new THREE.Color("#d7dddf");
 scene.environmentIntensity = 0.5;
-scene.environmentRotation.y = THREE.MathUtils.degToRad(184);
+scene.environmentRotation.x = 0;
+scene.environmentRotation.y = THREE.MathUtils.degToRad(180);
+scene.backgroundRotation.x = 0;
 scene.backgroundRotation.y = scene.environmentRotation.y;
 
 // Camera
@@ -528,6 +749,45 @@ renderer.shadowMap.autoUpdate = true;
 renderer.shadowMap.needsUpdate = true;
 
 viewer.prepend(renderer.domElement);
+
+let reflectionOrbEnabled = false;
+let reflectionOrbScene = null;
+let reflectionOrbCamera = null;
+let reflectionOrb = null;
+let reflectionMapScene = null;
+let reflectionMapCamera = null;
+let reflectionMap = null;
+let reflectionMapSource = null;
+let reflectionMapTexture = null;
+let reflectionOrbVisibilityHandler = null;
+if (import.meta.env.DEV) {
+  reflectionOrbScene = new THREE.Scene();
+  reflectionOrbScene.environment = scene.environment;
+  reflectionOrbCamera = new THREE.PerspectiveCamera(35, 1, 0.1, 10);
+  reflectionOrbCamera.position.z = 1.75;
+  reflectionOrb = new THREE.Mesh(
+    new THREE.SphereGeometry(0.5, 48, 32),
+    new THREE.MeshStandardMaterial({ color: 0xffffff, metalness: 1, roughness: 0.12 }),
+  );
+  reflectionOrbScene.add(reflectionOrb);
+  reflectionMapScene = new THREE.Scene();
+  reflectionMapCamera = new THREE.OrthographicCamera(-1, 1, 0.5, -0.5, 0.1, 10);
+  reflectionMapCamera.position.z = 2;
+  reflectionMapScene.add(new THREE.Mesh(
+    new THREE.PlaneGeometry(2, 1),
+    new THREE.MeshBasicMaterial({ color: "#22282a" }),
+  ));
+  reflectionMap = new THREE.Mesh(
+    new THREE.PlaneGeometry(1.94, 0.94),
+    new THREE.MeshBasicMaterial({ side: THREE.DoubleSide }),
+  );
+  reflectionMap.position.z = 0.01;
+  reflectionMapScene.add(reflectionMap);
+  reflectionOrbVisibilityHandler = (event) => {
+    reflectionOrbEnabled = Boolean(event.detail);
+  };
+  window.addEventListener("porsche-admin-visibility", reflectionOrbVisibilityHandler);
+}
 
 // Depth of field fades in near the car in any camera view.
 // Antialiasing for views that use postprocessing.
@@ -650,6 +910,7 @@ window.setHeadlightBloom = (changes = {}) => {
 };
 
 let activeView = "Overview";
+let tireViewPanEnabled = false;
 
 const dofSettings = {
   enabled: true,
@@ -662,6 +923,9 @@ const dofSettings = {
 };
 
 let dofModel = null;
+let tireCrestFocusMesh = null;
+const tireCrestFocusPoint = new THREE.Vector3();
+let hasTireCrestFocusPoint = false;
 let dofAmount = 0;
 let dofFocusTarget = dofSettings.focus;
 let dofLastTime = performance.now();
@@ -686,27 +950,35 @@ function updateDistanceDof(now) {
     bokeh.uniforms.maxblur.value = 0;
     return;
   }
+  const tireView = activeView === "Tire";
   const distance = framingBounds ? framingBounds.distanceToPoint(camera.position) : Infinity;
   const strength = dofSettings.enabled && framingBounds
     ? 1 - THREE.MathUtils.smoothstep(distance, dofSettings.nearDistance, dofSettings.farDistance)
     : 0;
   const blend = 1 - Math.exp(-dt / 0.22);
   dofAmount += (strength - dofAmount) * blend;
-  if (dofSettings.autoFocus && dofModel && (dofNeedsRefocus || (dofAmount > 0.001 && now - dofLastFocusTime > 120))) {
+  if (dofSettings.autoFocus && dofModel
+    && (dofNeedsRefocus || (dofAmount > 0.001 && (tireView || now - dofLastFocusTime > 120)))) {
     camera.updateMatrixWorld();
-    dofRay.setFromCamera(dofCenter, camera);
-    dofHits.length = 0;
-    dofRay.intersectObject(dofModel, true, dofHits);
-    const hit = dofHits.find((entry) => {
-      for (let object = entry.object; object; object = object.parent) {
-        if (!object.visible) return false;
-      }
-      return true;
-    });
-    // Focus on the car under the center of the viewer; use the orbit target if missed.
-    dofPoint.copy(hit ? hit.point : controls.target).applyMatrix4(camera.matrixWorldInverse);
+    let focusPoint;
+    if (tireView && hasTireCrestFocusPoint) {
+      focusPoint = tireCrestFocusPoint;
+    } else {
+      dofHits.length = 0;
+      dofRay.setFromCamera(dofCenter, camera);
+      dofRay.intersectObject(tireView && tireCrestFocusMesh
+        ? tireCrestFocusMesh : dofModel, true, dofHits);
+      const hit = dofHits.find((entry) => {
+        for (let object = entry.object; object; object = object.parent) {
+          if (!object.visible) return false;
+        }
+        return true;
+      });
+      focusPoint = hit?.point ?? controls.target;
+      dofHits.length = 0;
+    }
+    dofPoint.copy(focusPoint).applyMatrix4(camera.matrixWorldInverse);
     dofFocusTarget = Math.max(camera.near, -dofPoint.z);
-    dofHits.length = 0;
     dofLastFocusTime = now;
   }
   if (!dofSettings.autoFocus) dofFocusTarget = dofSettings.focus;
@@ -715,10 +987,14 @@ function updateDistanceDof(now) {
     dofNeedsRefocus = false;
     dofAmount = 0;
   } else {
-    bokeh.uniforms.focus.value += (dofFocusTarget - bokeh.uniforms.focus.value) * blend;
+    bokeh.uniforms.focus.value += (dofFocusTarget - bokeh.uniforms.focus.value)
+      * (tireView ? 1 : blend);
   }
   bokeh.uniforms.aperture.value = dofSettings.aperture * dofAmount;
-  bokeh.uniforms.maxblur.value = dofSettings.maxblur * dofAmount;
+  bokeh.uniforms.maxblur.value = Math.min(
+    dofSettings.maxblur * (tireView ? 3.75 : 1),
+    0.03,
+  ) * dofAmount;
   bokeh.enabled = dofAmount > 0.001;
 }
 
@@ -775,8 +1051,11 @@ for (const [axis, title] of [["x", "HDR tilt X"], ["z", "HDR tilt Z"]]) {
     scene.backgroundRotation[axis] = scene.environmentRotation[axis];
     updateCaption();
   });
-  // Capture local reflections once on release, rather than throughout dragging.
-  slider.addEventListener("change", () => localReflections?.refresh());
+  // Rebuild symmetric HDR reflections once on release, not throughout dragging.
+  slider.addEventListener("change", () => {
+    refreshLightStudioPanoramas();
+    localReflections?.refresh();
+  });
   label.append(caption, slider);
   hdriControls.insertBefore(label, document.querySelector("#dev-fine-adjustments"));
   hdrTiltControls.push({ slider, updateCaption });
@@ -791,9 +1070,178 @@ resetHdrTilt.addEventListener("click", () => {
     slider.value = "0";
     updateCaption();
   }
+  refreshLightStudioPanoramas();
   localReflections?.refresh();
 });
 hdriControls.insertBefore(resetHdrTilt, document.querySelector("#dev-fine-adjustments"));
+
+const wireframeToggle = document.createElement("button");
+wireframeToggle.type = "button";
+wireframeToggle.id = "wireframe-toggle";
+wireframeToggle.textContent = "Wireframe: Off";
+wireframeToggle.setAttribute("aria-pressed", "false");
+wireframeToggle.addEventListener("click", () => {
+  wireframeEnabled = !wireframeEnabled;
+  applyModelWireframe();
+  wireframeToggle.textContent = `Wireframe: ${wireframeEnabled ? "On" : "Off"}`;
+  wireframeToggle.setAttribute("aria-pressed", String(wireframeEnabled));
+});
+hdriControls.insertBefore(wireframeToggle, document.querySelector("#dev-fine-adjustments"));
+
+const dynamicHdrMarkEditor = document.createElement("details");
+dynamicHdrMarkEditor.className = "scene-advanced";
+dynamicHdrMarkEditor.id = "dynamic-hdr-mark-editor";
+const dynamicHdrMarkSummary = document.createElement("summary");
+dynamicHdrMarkSummary.textContent = "Dynamic HDR mark edits";
+dynamicHdrMarkEditor.append(dynamicHdrMarkSummary);
+const dynamicHdrMarkGrid = document.createElement("div");
+dynamicHdrMarkGrid.className = "scene-sliders";
+dynamicHdrMarkGrid.style.gridTemplateColumns = "minmax(0, 1fr)";
+const dynamicHdrMarkSelectLabel = document.createElement("label");
+dynamicHdrMarkSelectLabel.textContent = "Feature";
+const dynamicHdrMarkSelect = document.createElement("select");
+dynamicHdrMarkSelect.id = "dynamic-hdr-mark-feature";
+dynamicHdrMarkSelect.style.width = "100%";
+const dynamicHdrMarkNames = {
+  broadShadow: "Broad shadow",
+  centerStand: "Center stand",
+  sideStand: "Outer stand pair",
+};
+for (const [key, name] of Object.entries(dynamicHdrMarkNames)) {
+  const option = document.createElement("option");
+  option.value = key;
+  option.textContent = name;
+  dynamicHdrMarkSelect.append(option);
+}
+dynamicHdrMarkSelectLabel.append(dynamicHdrMarkSelect);
+dynamicHdrMarkGrid.append(dynamicHdrMarkSelectLabel);
+const dynamicHdrMarkControls = new Map();
+const dynamicHdrMarkFields = [
+  { key: "u", label: "Panorama U", min: 0, max: 1, step: 0.001 },
+  { key: "v", label: "Panorama V", min: 0, max: 1, step: 0.001 },
+  { key: "width", label: "Width", min: 0.001, max: 0.15, step: 0.001 },
+  { key: "height", label: "Height", min: 0.01, max: 0.45, step: 0.005 },
+  { key: "strength", label: "Darkness", min: 0, max: 1, step: 0.01 },
+  { key: "blur", label: "Blur", min: 0, max: 1, step: 0.01 },
+];
+let dynamicHdrMarkUpdateFrame = 0;
+let dynamicHdrMarkSaveTimer = null;
+let dynamicHdrProbeRefreshTimer = null;
+const dynamicHdrMarkStatus = document.createElement("small");
+dynamicHdrMarkStatus.id = "dynamic-hdr-mark-status";
+dynamicHdrMarkStatus.setAttribute("role", "status");
+dynamicHdrMarkStatus.setAttribute("aria-live", "polite");
+dynamicHdrMarkStatus.textContent = "Edits save in this browser.";
+function formatDynamicHdrMarkValue(key, value) {
+  return key === "strength" || key === "blur"
+    ? `${Math.round(value * 100)}%`
+    : value.toFixed(3);
+}
+function syncDynamicHdrMarkControls() {
+  const mark = dynamicHdrMarks[dynamicHdrMarkSelect.value];
+  for (const { key, slider, output } of dynamicHdrMarkControls.values()) {
+    slider.value = String(mark[key]);
+    output.textContent = formatDynamicHdrMarkValue(key, mark[key]);
+  }
+}
+function saveDynamicHdrMarkEdits() {
+  if (dynamicHdrMarkSaveTimer !== null) {
+    clearTimeout(dynamicHdrMarkSaveTimer);
+    dynamicHdrMarkSaveTimer = null;
+  }
+  try {
+    localStorage.setItem(dynamicHdrMarksStorageKey, JSON.stringify(dynamicHdrMarks));
+    dynamicHdrMarkStatus.textContent = "Saved in this browser.";
+  } catch (error) {
+    console.warn("Could not save Dynamic HDR mark edits.", error);
+    dynamicHdrMarkStatus.textContent = "Could not save edits in this browser.";
+  }
+}
+function queueDynamicHdrMarkSave() {
+  if (dynamicHdrMarkSaveTimer !== null) clearTimeout(dynamicHdrMarkSaveTimer);
+  dynamicHdrMarkSaveTimer = setTimeout(saveDynamicHdrMarkEdits, 300);
+}
+function queueDynamicHdrMarkUpdate() {
+  if (dynamicHdrMarkUpdateFrame) return;
+  dynamicHdrMarkUpdateFrame = requestAnimationFrame(() => {
+    dynamicHdrMarkUpdateFrame = 0;
+    greenStudio?.setLightingMarks(dynamicHdrMarks);
+    if (reflectionMapTexture && scene.environment === greenStudio?.lighting) {
+      reflectionMapTexture.needsUpdate = true;
+    }
+  });
+}
+function queueDynamicHdrProbeRefresh() {
+  if (dynamicHdrProbeRefreshTimer !== null) clearTimeout(dynamicHdrProbeRefreshTimer);
+  dynamicHdrProbeRefreshTimer = setTimeout(() => {
+    dynamicHdrProbeRefreshTimer = null;
+    if (backgroundMode === GREEN_STUDIO) localReflections?.refresh();
+  }, 100);
+}
+for (const field of dynamicHdrMarkFields) {
+  const label = document.createElement("label");
+  const caption = document.createElement("span");
+  caption.textContent = field.label;
+  const output = document.createElement("output");
+  const slider = document.createElement("input");
+  slider.type = "range";
+  slider.id = `dynamic-hdr-mark-${field.key}`;
+  slider.min = String(field.min);
+  slider.max = String(field.max);
+  slider.step = String(field.step);
+  slider.style.width = "100%";
+  label.htmlFor = slider.id;
+  label.append(caption, output, slider);
+  dynamicHdrMarkGrid.append(label);
+  dynamicHdrMarkControls.set(field.key, { key: field.key, slider, output });
+  slider.addEventListener("input", () => {
+    const value = Number(slider.value);
+    if (!Number.isFinite(value)) {
+      console.warn(`Ignored invalid Dynamic HDR ${field.label} value.`);
+      return;
+    }
+    dynamicHdrMarks[dynamicHdrMarkSelect.value][field.key] = value;
+    output.textContent = formatDynamicHdrMarkValue(field.key, value);
+    dynamicHdrMarkStatus.textContent = "Unsaved edits…";
+    queueDynamicHdrMarkUpdate();
+    queueDynamicHdrMarkSave();
+  });
+  slider.addEventListener("change", () => {
+    saveDynamicHdrMarkEdits();
+    queueDynamicHdrProbeRefresh();
+  });
+}
+dynamicHdrMarkSelect.addEventListener("change", syncDynamicHdrMarkControls);
+syncDynamicHdrMarkControls();
+dynamicHdrMarkGrid.append(dynamicHdrMarkStatus);
+const resetDynamicHdrMark = document.createElement("button");
+resetDynamicHdrMark.type = "button";
+resetDynamicHdrMark.id = "reset-dynamic-hdr-mark";
+resetDynamicHdrMark.textContent = "Reset selected mark";
+resetDynamicHdrMark.addEventListener("click", () => {
+  const key = dynamicHdrMarkSelect.value;
+  dynamicHdrMarks[key] = { ...DYNAMIC_HDR_MARK_DEFAULTS[key] };
+  syncDynamicHdrMarkControls();
+  dynamicHdrMarkStatus.textContent = "Unsaved edits…";
+  queueDynamicHdrMarkUpdate();
+  saveDynamicHdrMarkEdits();
+  queueDynamicHdrProbeRefresh();
+});
+const resetAllDynamicHdrMarks = document.createElement("button");
+resetAllDynamicHdrMarks.type = "button";
+resetAllDynamicHdrMarks.id = "reset-all-dynamic-hdr-marks";
+resetAllDynamicHdrMarks.textContent = "Reset all marks";
+resetAllDynamicHdrMarks.addEventListener("click", () => {
+  dynamicHdrMarks = copyDefaultDynamicHdrMarks();
+  syncDynamicHdrMarkControls();
+  dynamicHdrMarkStatus.textContent = "Unsaved edits…";
+  queueDynamicHdrMarkUpdate();
+  saveDynamicHdrMarkEdits();
+  queueDynamicHdrProbeRefresh();
+});
+dynamicHdrMarkGrid.append(resetDynamicHdrMark, resetAllDynamicHdrMarks);
+dynamicHdrMarkEditor.append(dynamicHdrMarkGrid);
+hdriControls.insertBefore(dynamicHdrMarkEditor, document.querySelector("#dev-fine-adjustments"));
 
 async function selectHdri(filename, allowFallback = false) {
   if (!hdriFiles.includes(filename)) return;
@@ -813,11 +1261,9 @@ async function selectHdri(filename, allowFallback = false) {
     texture.mapping = THREE.EquirectangularReflectionMapping;
     const previous = panorama;
     panorama = texture;
-    darkBlurredPanorama?.dispose();
-    darkBlurredPanorama = makeSoftDarkHdri(texture);
+    refreshLightStudioPanoramas();
     updateNeutralRimReflections();
     updateNeutralDetailReflections();
-    if (backgroundMode !== GREEN_STUDIO) applyStudioPreset();
     scene.backgroundBlurriness = 0.1;
     activeHdri = filename;
     try { localStorage.setItem(hdriStorageKey, filename); } catch {}
@@ -863,6 +1309,37 @@ sun.shadow.bias = -0.0001;
 
 scene.add(sun);
 scene.add(sun.target);
+
+const oppositeSun = new THREE.DirectionalLight(0xffffff, 0);
+oppositeSun.position.set(-3, 6, 4);
+oppositeSun.castShadow = true;
+oppositeSun.shadow.intensity = 1;
+oppositeSun.shadow.mapSize.set(2048, 2048);
+oppositeSun.shadow.camera.left = -4;
+oppositeSun.shadow.camera.right = 4;
+oppositeSun.shadow.camera.top = 4;
+oppositeSun.shadow.camera.bottom = -4;
+oppositeSun.shadow.camera.near = 0.1;
+oppositeSun.shadow.camera.far = 20;
+oppositeSun.shadow.camera.updateProjectionMatrix();
+oppositeSun.shadow.normalBias = 0.012;
+oppositeSun.shadow.bias = -0.0001;
+scene.add(oppositeSun);
+scene.add(oppositeSun.target);
+
+const topSun = new THREE.DirectionalLight(0xffffff, 0);
+topSun.position.set(0, 6, 4);
+topSun.castShadow = false;
+topSun.shadow.mapSize.set(2048, 2048);
+topSun.shadow.camera.left = -4;
+topSun.shadow.camera.right = 4;
+topSun.shadow.camera.top = 4;
+topSun.shadow.camera.bottom = -4;
+topSun.shadow.camera.near = 0.1;
+topSun.shadow.camera.far = 20;
+topSun.shadow.camera.updateProjectionMatrix();
+scene.add(topSun);
+scene.add(topSun.target);
 
 function syncStudioPaint() {
   localReflections?.refresh();
@@ -924,12 +1401,21 @@ function createWheelFill(bounds) {
 }
 
 function applyStudioPreset() {
-  // Local probes remain enabled; Dynamic captures exclude the tinted studio surfaces.
-  localReflections?.setEnabled(true);
-  localReflections?.refresh();
-  const night = timeOfDay === "night";
-  wheelFill.visible = !night && (backgroundMode === GREEN_STUDIO || backgroundMode === "studio");
+  // Light studio uses a symmetric HDR; Dynamic keeps its local reflection probe.
   const green = backgroundMode === GREEN_STUDIO;
+  localReflections?.setEnabled(green);
+  if (green) localReflections?.refresh();
+  topSun.intensity = 0.2;
+  topSun.castShadow = green;
+  const night = timeOfDay === "night";
+  wheelFill.visible = false;
+  sun.shadow.intensity = green ? 1 : 2;
+  topSun.shadow.intensity = sun.shadow.intensity;
+  topSun.shadow.normalBias = green ? 0.025 : 0.012;
+  topSun.shadow.bias = green ? -0.00005 : -0.0001;
+  oppositeSun.intensity = 0.05;
+  oppositeSun.castShadow = true;
+  oppositeSun.shadow.intensity = sun.shadow.intensity;
   updateDynamicCrestMetalness();
   const darkStudio = backgroundMode === "studio" && night;
   // Dynamic-only shadow acne correction: retain real-time shadows, but offset
@@ -945,7 +1431,7 @@ function applyStudioPreset() {
   renderer.shadowMap.needsUpdate = true;
   if (green) {
     if (!greenStudio) {
-      greenStudio = createGreenStudio();
+      greenStudio = createGreenStudio(dynamicHdrMarks);
       scene.add(greenStudio.floor);
     }
     syncStudioPaint();
@@ -956,11 +1442,14 @@ function applyStudioPreset() {
     delete renderer.domElement.dataset.dynamicStudio;
     const studioColor = night ? "#b2b2b2" : "#d7dddf";
     scene.background = new THREE.Color(darkStudio ? "#191c22" : studioColor);
-    scene.environment = darkStudio ? (darkBlurredPanorama ?? panorama) : panorama;
+    const lightEnvironment = symmetricPanorama ?? panorama;
+    scene.environment = darkStudio
+      ? (darkBlurredPanorama ?? lightEnvironment)
+      : lightEnvironment;
     scene.backgroundIntensity = darkStudio ? 0.08 : (night ? 0.12 : 0.3);
     // Night mode uses the darkened HDRI only for the Light studio.
     scene.environmentIntensity = night ? 0.2 : 0.5;
-    sun.intensity = darkStudio ? (night ? 0 : 0.55) : (night ? 0 : 3);
+    sun.intensity = 0.05;
   }
   if (groundMesh) {
     groundMesh.visible = !green;
@@ -1058,6 +1547,111 @@ const elasticOrbit = installElasticOrbit(
   camera,
   elasticOrbitSettings,
 );
+tireOrbitBoundary = installTireOrbitBoundary(controls, camera, tireViewNavigation);
+
+function installTireOrbitBoundary(orbit, orbitCamera, settings) {
+  const overshoot = THREE.MathUtils.degToRad(settings.rotationOvershootDegrees);
+  const originalUpdate = orbit.update.bind(orbit);
+  const offset = new THREE.Vector3();
+  const spherical = new THREE.Spherical();
+  let bounds = null;
+  let dragging = false;
+  let returning = null;
+
+  function readAzimuth() {
+    offset.copy(orbitCamera.position).sub(orbit.target);
+    return spherical.setFromVector3(offset).theta;
+  }
+
+  function setAzimuth(angle) {
+    offset.copy(orbitCamera.position).sub(orbit.target);
+    spherical.setFromVector3(offset);
+    spherical.theta = angle;
+    orbitCamera.position.copy(orbit.target).add(offset.setFromSpherical(spherical));
+    orbitCamera.lookAt(orbit.target);
+  }
+
+  function setAzimuthLimits(allowOvershoot) {
+    const extension = allowOvershoot ? overshoot : 0;
+    orbit.minAzimuthAngle = bounds.min - extension;
+    orbit.maxAzimuthAngle = bounds.max + extension;
+  }
+
+  orbit.addEventListener("start", () => {
+    if (!bounds) return;
+    dragging = true;
+    returning = null;
+    setAzimuthLimits(true);
+  });
+
+  orbit.addEventListener("end", () => {
+    if (!bounds) return;
+    dragging = false;
+    const angle = readAzimuth();
+    const target = angle < bounds.min ? bounds.min
+      : angle > bounds.max ? bounds.max : null;
+    returning = target === null ? null : { angle, target, time: performance.now() };
+    setAzimuthLimits(Boolean(returning));
+  });
+
+  orbit.update = (...args) => {
+    if (!bounds) return originalUpdate(...args);
+    const before = readAzimuth();
+    setAzimuthLimits(dragging || Boolean(returning));
+    const changed = originalUpdate(...args);
+    const after = readAzimuth();
+
+    if (dragging && after > bounds.max && after > before) {
+      const outer = bounds.max + overshoot;
+      const base = Math.max(bounds.max, Math.min(before, outer));
+      const drag = after - base;
+      const remaining = outer - base;
+      const angle = base + remaining * (1 - Math.exp(
+        -drag / (overshoot * settings.rotationResistance),
+      ));
+      setAzimuth(Math.min(angle, outer));
+    } else if (dragging && after < bounds.min && after < before) {
+      const outer = bounds.min - overshoot;
+      const base = Math.min(bounds.min, Math.max(before, outer));
+      const drag = base - after;
+      const remaining = base - outer;
+      const angle = base - remaining * (1 - Math.exp(
+        -drag / (overshoot * settings.rotationResistance),
+      ));
+      setAzimuth(Math.max(angle, outer));
+    } else if (!dragging && returning) {
+      const t = Math.min(
+        (performance.now() - returning.time) / settings.rotationReturnDuration,
+        1,
+      );
+      const ease = t * t * (3 - 2 * t);
+      setAzimuth(THREE.MathUtils.lerp(returning.angle, returning.target, ease));
+      if (t === 1) {
+        returning = null;
+        setAzimuthLimits(false);
+      }
+    }
+
+    return changed;
+  };
+
+  return {
+    setCenter(angle) {
+      const range = THREE.MathUtils.degToRad(settings.rotationRangeDegrees);
+      bounds = { min: angle - range, max: angle + range };
+      dragging = false;
+      returning = null;
+      setAzimuthLimits(false);
+    },
+    clear() {
+      bounds = null;
+      dragging = false;
+      returning = null;
+      orbit.minAzimuthAngle = -Infinity;
+      orbit.maxAzimuthAngle = Infinity;
+    },
+  };
+}
 
 function installElasticOrbit(orbit, orbitCamera, settings) {
   const start = THREE.MathUtils.degToRad(settings.startAngle);
@@ -1256,6 +1850,21 @@ controls.addEventListener("start", () => {
 
 // Connect interface actions
 ui.connect({
+  wheels(option) {
+    selectedWheelOption = option;
+    wheelVariantController?.apply(option);
+  },
+
+  tireViewPan(enabled) {
+    tireViewPanEnabled = Boolean(enabled);
+    const panInTireView = tireViewPanEnabled
+      && activeView === "Tire"
+      && !navigationInterior
+      && !transition;
+    controls.enablePan = panInTireView;
+    controls.screenSpacePanning = panInTireView;
+  },
+
   paint(color) {
     selectedPaintColor = color;
     paintMaterials.forEach(({ material, original }) => {
@@ -1272,6 +1881,7 @@ ui.connect({
 
   view(name) {
     activeView = name;
+    ui.showNavigationTip(Boolean(doorControls?.count));
     autoFrame = name !== "Tire" && !presets[name]?.interior;
     moveTo(autoFrame ? fitView(presets[name]) : presets[name]);
   },
@@ -1279,6 +1889,7 @@ ui.connect({
   restore(view) {
     autoFrame = false;
     activeView = view.name === "Tire" ? "Tire" : "Custom";
+    ui.showNavigationTip(Boolean(doorControls?.count));
     ui.manualView();
     const interior = view.interior ?? /^Interior[_ ]/i.test(view.name || '');
     moveTo({ ...view, interior });
@@ -1347,6 +1958,7 @@ ui.connect({
     if (key === "rotation") {
       scene.environmentRotation.y = THREE.MathUtils.degToRad(value);
       scene.backgroundRotation.y = scene.environmentRotation.y;
+      refreshLightStudioPanoramas();
       localReflections?.refresh();
     }
   },
@@ -1369,9 +1981,13 @@ loader.load(
     const model = new THREE.Group();
     model.add(gltf.scene);
     timeVariantRoot = gltf.scene;
+    wheelVariantController = createWheelVariantController(timeVariantRoot);
     isolateRimMaterials(timeVariantRoot);
     isolateReflectiveDetails(timeVariantRoot);
+    applyModelWireframe();
     timeVariants = gltf.userData.timeVariantsController;
+    tireCrestFocusMesh = timeVariantRoot.getObjectByName("FL_porschCrest_geo");
+    hasTireCrestFocusPoint = false;
     dofModel = model;
     scene.add(model);
 
@@ -1392,6 +2008,14 @@ loader.load(
     box = new THREE.Box3().setFromObject(model);
     model.position.sub(box.getCenter(new THREE.Vector3()));
     model.updateMatrixWorld(true);
+
+    if (tireCrestFocusMesh) {
+      const crestBounds = new THREE.Box3().setFromObject(tireCrestFocusMesh);
+      if (!crestBounds.isEmpty()) {
+        crestBounds.getCenter(tireCrestFocusPoint);
+        hasTireCrestFocusPoint = true;
+      }
+    }
 
     // Model shadows
     model.traverse((object) => {
@@ -1427,9 +2051,9 @@ loader.load(
         };
       },
     });
-    localReflections.setEnabled(true);
+    localReflections.setEnabled(backgroundMode === GREEN_STUDIO);
     window.refreshLocalReflections = () => localReflections?.refresh();
-    const groundY = carBounds.min.y - 0.005;
+    const groundY = carBounds.min.y;
 
     // Ground fade texture
     const fadeCanvas = document.createElement("canvas");
@@ -1895,6 +2519,7 @@ loader.load(
     contactShadowPlane = contactShadow;
     scene.add(contactShadow);
     sun.target.position.set(0, groundY + 0.5, 0);
+    oppositeSun.target.position.copy(sun.target.position);
 
     // Camera framing
     const sphere = new THREE.Box3()
@@ -1977,10 +2602,10 @@ loader.load(
       },
 
       Tire: {
-        position: [3.242937566664891, -0.12440124618559677, -3.440672121647491],
-        target: [0, 0, 0],
+        position: [2.4873626279436865, -0.26080465050777085, 0.33127804264354643],
+        target: [0.793373, -0.273562, 1.103624],
         fov: 20,
-        preserveDesktopFraming: true,
+        preserveTarget: true,
       },
     };
 
@@ -2028,290 +2653,22 @@ loader.load(
   },
 );
 
-// High-quality still export: temporarily render the existing composer at a larger
-// resolution, preserving the camera and all enabled postprocessing passes.
-let exportingStill = false;
-const stillButton = document.createElement("button");
-stillButton.type = "button";
-stillButton.id = "viewer-render-image";
-stillButton.setAttribute("aria-label", "High quality render");
-stillButton.title = "Render current view as high-quality PNG";
-stillButton.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h3l2-2h6l2 2h3a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V8a1 1 0 0 1 1-1Z"/><circle cx="12" cy="13" r="3.5"/></svg>`;
-// Match the eye/visibility button's actual theme styles, including hover rules
-// via the shared class, and position immediately beside it in the viewer.
-const visibilityButton = document.querySelector("#toggle-viewer-overlays");
-// The eye icon sits at the far RIGHT edge of the viewer, so the camera must
-// be placed to its LEFT (placing it to the right clips it out of view).
-viewer.appendChild(stillButton);
-function syncRenderButtonStyle() {
-  if (!visibilityButton) return;
-  const eye = visibilityButton.getBoundingClientRect();
-  const container = viewer.getBoundingClientRect();
-  if (!eye.width || !eye.height) return;
-  const style = getComputedStyle(visibilityButton);
-  Object.assign(stillButton.style, {
-    position: "absolute",
-    top: `${eye.top - container.top}px`,
-    left: `${eye.left - container.left - eye.width - 8}px`,
-    right: "auto",
-    bottom: "auto",
-    width: `${eye.width}px`,
-    height: `${eye.height}px`,
-    padding: "0",
-    margin: "0",
-    border: style.border,
-    borderRadius: style.borderRadius,
-    background: style.backgroundColor,
-    color: style.color,
-    boxShadow: style.boxShadow,
-    opacity: style.opacity,
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "center",
-    visibility: "visible",
-    pointerEvents: "auto",
-    cursor: "pointer",
-    zIndex: "100",
-    boxSizing: "border-box"
-  });
-  const eyeSvg = visibilityButton.querySelector("svg");
-  const cameraSvg = stillButton.querySelector("svg");
-  if (eyeSvg && cameraSvg) {
-    const icon = eyeSvg.getBoundingClientRect();
-    cameraSvg.style.width = `${icon.width || 18}px`;
-    cameraSvg.style.height = `${icon.height || 18}px`;
-  }
-}
-stillButton.addEventListener("mouseenter", () => { stillButton.style.filter = "brightness(1.15)"; });
-stillButton.addEventListener("mouseleave", () => { stillButton.style.filter = ""; });
-requestAnimationFrame(syncRenderButtonStyle);
-setTimeout(syncRenderButtonStyle, 250);
-window.addEventListener("resize", syncRenderButtonStyle);
-if (typeof ResizeObserver !== "undefined") new ResizeObserver(syncRenderButtonStyle).observe(viewer);
-// Keep the icon in sync with the site's light/dark theme.
-new MutationObserver(syncRenderButtonStyle).observe(document.documentElement, { attributes: true, attributeFilter: ["class", "data-theme"] });
-const stillPanel = document.createElement("div");
-Object.assign(stillPanel.style, {
-  display: "none", position: "fixed", zIndex: "101",
-  width: "min(210px, calc(100vw - 24px))", padding: "14px", boxSizing: "border-box",
-  border: "1px solid rgba(255,255,255,.55)", borderRadius: "20px",
-  background: "rgba(225,230,234,.18)", backdropFilter: "blur(16px) saturate(130%)",
-  webkitBackdropFilter: "blur(16px) saturate(130%)",
-  color: "#202528", font: "13px system-ui, sans-serif",
-  boxShadow: "0 8px 22px rgba(30,35,40,.09)"
+// Keep capture lifecycle and its temporary UI outside viewer orchestration.
+const stillExportController = createStillExportController({
+  viewer,
+  renderer,
+  composer,
+  camera,
+  scene,
+  getDofModel: () => dofModel,
+  getActiveView: () => activeView,
+  getPaintLabel: () => document.querySelector("#paint-label")?.textContent?.trim(),
 });
-stillPanel.innerHTML = `
-  <div style="font-weight:650;font-size:16px;margin-bottom:10px">Capture</div>
-  <label for="still-resolution" style="display:block;font-size:13px;font-weight:600;margin-bottom:6px">Output resolution</label>
-  <select id="still-resolution" aria-label="Output resolution" style="display:block;width:100%;box-sizing:border-box;padding:10px 12px;border:1px solid rgba(90,100,110,.18);border-radius:12px;background:rgba(255,255,255,.77);color:#202528;font:14px system-ui,sans-serif;margin-bottom:10px">
-    <option value="1920">1080p</option>
-    <option value="3840" selected>4K</option>
-    <option value="7680">8K</option>
-  </select>
-  <label style="display:flex;align-items:center;gap:8px;margin:0 0 10px;font-size:12px;cursor:pointer"><input id="still-masked" type="checkbox" checked style="accent-color:#202528">Also save transparent PNG (car only)</label>
-  <button id="still-export" style="display:block;width:100%;padding:10px;border:1px solid rgba(255,255,255,.25);border-radius:12px;background:#202528;color:#fff;font:600 14px system-ui;cursor:pointer">Capture</button>
-  <div id="still-status" role="status" style="display:none;margin-top:8px;line-height:1.35;color:#4e565c;font-size:11px;overflow-wrap:anywhere" aria-live="polite"></div>
-`;
-document.body.append(stillPanel);
-function positionStillPanel() {
-  if (stillPanel.style.display === "none") return;
-  const buttonRect = stillButton.getBoundingClientRect();
-  const viewerRect = viewer.getBoundingClientRect();
-  // The panel is fixed to the viewport; recalculate from the button on scroll.
-  if (viewerRect.bottom <= 0 || viewerRect.top >= window.innerHeight) {
-    stillPanel.style.display = "none";
-    return;
-  }
-  const panelWidth = stillPanel.offsetWidth;
-  const panelHeight = stillPanel.offsetHeight;
-  const left = Math.max(12, Math.min(buttonRect.right - panelWidth, window.innerWidth - panelWidth - 12));
-  const below = buttonRect.bottom + 10;
-  const above = buttonRect.top - panelHeight - 10;
-  const top = below + panelHeight <= Math.min(window.innerHeight - 12, viewerRect.bottom)
-    ? below : (above >= Math.max(12, viewerRect.top) ? above : Math.max(12, Math.min(below, window.innerHeight - panelHeight - 12)));
-  stillPanel.style.left = `${left}px`;
-  stillPanel.style.top = `${top}px`;
-  stillPanel.style.right = "auto";
-}
-stillButton.addEventListener("click", () => {
-  const isOpening = stillPanel.style.display === "none";
-  stillPanel.style.display = isOpening ? "block" : "none";
-  if (isOpening) positionStillPanel();
-});
-window.addEventListener("scroll", positionStillPanel, { passive: true });
-window.addEventListener("resize", positionStillPanel);
-if (typeof ResizeObserver !== "undefined") new ResizeObserver(positionStillPanel).observe(viewer);
-const stillStatus = stillPanel.querySelector("#still-status");
-const stillExport = stillPanel.querySelector("#still-export");
-new MutationObserver(() => { stillStatus.style.display = stillStatus.textContent.trim() ? "block" : "none"; }).observe(stillStatus, { childList: true, characterData: true, subtree: true });
-
-async function exportHighQualityStill({ longEdge = 3840, masked = false } = {}) {
-  if (exportingStill) return;
-  const vw = Math.max(1, viewer.clientWidth);
-  const vh = Math.max(1, viewer.clientHeight);
-  const aspect = vw / vh;
-  const outputW = Math.round(aspect >= 1 ? longEdge : longEdge * aspect);
-  const outputH = Math.round(aspect >= 1 ? longEdge / aspect : longEdge);
-  const factor = 2; // Always supersample at 2×
-  const renderW = outputW * factor;
-  const renderH = outputH * factor;
-  const maxTexture = renderer.capabilities.maxTextureSize;
-  if (Math.max(renderW, renderH) > maxTexture) {
-    throw new Error(`GPU texture limit is ${maxTexture}px. Choose a lower resolution.`);
-  }
-  if (renderW * renderH > 36000000) {
-    throw new Error("Requested render is too large for safe browser capture. Choose a lower resolution.");
-  }
-  exportingStill = true;
-  const previousAspect = camera.aspect;
-  const previousPixelRatio = renderer.getPixelRatio();
-  const previousSize = renderer.getSize(new THREE.Vector2());
-  const previousComposerRatio = composer._pixelRatio;
-  const previousShadowNeedsUpdate = renderer.shadowMap.needsUpdate;
-  const previousBackground = scene.background;
-  const previousOverrideMaterial = scene.overrideMaterial;
-  const previousAutoShadowUpdate = renderer.shadowMap.autoUpdate;
-  try {
-    stillStatus.textContent = `Rendering ${renderW} × ${renderH}…`;
-    stillExport.disabled = true;
-    // Yield to paint the status before the synchronous GPU work.
-    await new Promise(resolve => requestAnimationFrame(resolve));
-    renderer.setPixelRatio(1);
-    renderer.setSize(renderW, renderH, false);
-    composer.setPixelRatio(1);
-    composer.setSize(renderW, renderH);
-    camera.aspect = outputW / outputH;
-    camera.updateProjectionMatrix();
-    renderer.shadowMap.needsUpdate = true;
-    composer.render();
-    const source = renderer.domElement;
-    let blob;
-    if (factor === 1) {
-      blob = await new Promise(resolve => source.toBlob(resolve, "image/png"));
-    } else {
-      const canvas = document.createElement("canvas");
-      canvas.width = outputW;
-      canvas.height = outputH;
-      const ctx = canvas.getContext("2d");
-      if (!ctx) throw new Error("Unable to create output canvas.");
-      ctx.imageSmoothingEnabled = true;
-      ctx.imageSmoothingQuality = "high";
-      ctx.drawImage(source, 0, 0, outputW, outputH);
-      blob = await new Promise(resolve => canvas.toBlob(resolve, "image/png"));
-    }
-    if (!blob) throw new Error("PNG encoding failed.");
-    const safeFilenamePart = (value) => String(value || "Unknown")
-      .trim().replace(/[^a-z0-9]+/gi, "-").replace(/^-+|-+$/g, "") || "Unknown";
-    const paintLabel = document.querySelector("#paint-label")?.textContent?.trim() || "White";
-    const viewLabel = activeView === "Custom" ? "Custom-View" : activeView;
-    const basename = `${safeFilenamePart(paintLabel)}-${safeFilenamePart(viewLabel)}`;
-    function downloadPng(png, filename) {
-      const url = URL.createObjectURL(png);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 60000);
-    }
-    downloadPng(blob, `${basename}.png`);
-
-    if (masked) {
-      if (!dofModel) throw new Error("Car model not ready for transparent capture.");
-      stillStatus.textContent = "Generating car-only transparency mask…";
-      await new Promise(resolve => requestAnimationFrame(resolve));
-      // Render an isolated white silhouette at the same supersampled resolution.
-      // This is more reliable than requesting alpha from a postprocessing composer,
-      // which can discard transparency during GTAO / depth-of-field passes.
-      const hiddenRoots = [];
-      const maskMaterial = new THREE.MeshBasicMaterial({ color: 0xffffff, side: THREE.DoubleSide, toneMapped: false });
-      const maskCanvas = document.createElement("canvas");
-      maskCanvas.width = outputW;
-      maskCanvas.height = outputH;
-      const maskCtx = maskCanvas.getContext("2d", { willReadFrequently: true });
-      if (!maskCtx) throw new Error("Unable to create transparency mask canvas.");
-      try {
-        for (const child of scene.children) {
-          if (child !== dofModel && child.visible) {
-            hiddenRoots.push(child);
-            child.visible = false;
-          }
-        }
-        scene.background = new THREE.Color(0x000000);
-        scene.overrideMaterial = maskMaterial;
-        renderer.shadowMap.autoUpdate = false;
-        renderer.shadowMap.needsUpdate = false;
-        renderer.render(scene, camera);
-        maskCtx.imageSmoothingEnabled = true;
-        maskCtx.imageSmoothingQuality = "high";
-        maskCtx.drawImage(renderer.domElement, 0, 0, outputW, outputH);
-      } finally {
-        for (const child of hiddenRoots) child.visible = true;
-        scene.background = previousBackground;
-        scene.overrideMaterial = previousOverrideMaterial;
-        renderer.shadowMap.autoUpdate = previousAutoShadowUpdate;
-        maskMaterial.dispose();
-      }
-      // Convert the antialiased white silhouette to alpha, then apply it to
-      // the original fully shaded beauty render (including its paint and glass).
-      const pixels = maskCtx.getImageData(0, 0, outputW, outputH);
-      for (let i = 0; i < pixels.data.length; i += 4) {
-        const coverage = Math.max(pixels.data[i], pixels.data[i + 1], pixels.data[i + 2]);
-        pixels.data[i] = pixels.data[i + 1] = pixels.data[i + 2] = 255;
-        pixels.data[i + 3] = coverage;
-      }
-      maskCtx.putImageData(pixels, 0, 0);
-      const transparentCanvas = document.createElement("canvas");
-      transparentCanvas.width = outputW;
-      transparentCanvas.height = outputH;
-      const transparentCtx = transparentCanvas.getContext("2d");
-      if (!transparentCtx) throw new Error("Unable to create transparent PNG canvas.");
-      const beauty = await createImageBitmap(blob);
-      try {
-        transparentCtx.drawImage(beauty, 0, 0);
-      } finally {
-        beauty.close();
-      }
-      transparentCtx.globalCompositeOperation = "destination-in";
-      transparentCtx.drawImage(maskCanvas, 0, 0);
-      const transparentBlob = await new Promise(resolve => transparentCanvas.toBlob(resolve, "image/png"));
-      if (!transparentBlob) throw new Error("Transparent PNG encoding failed.");
-      downloadPng(transparentBlob, `${basename}-Transparent.png`);
-    }
-    stillStatus.textContent = `Saved ${outputW} × ${outputH} ${masked ? "standard and transparent PNGs" : "PNG"}.`;
-  } finally {
-    renderer.setPixelRatio(previousPixelRatio);
-    renderer.setSize(previousSize.x, previousSize.y, false);
-    composer.setPixelRatio(previousComposerRatio);
-    composer.setSize(previousSize.x, previousSize.y);
-    camera.aspect = previousAspect;
-    camera.updateProjectionMatrix();
-    renderer.shadowMap.needsUpdate = previousShadowNeedsUpdate;
-    renderer.shadowMap.autoUpdate = previousAutoShadowUpdate;
-    scene.background = previousBackground;
-    scene.overrideMaterial = previousOverrideMaterial;
-    exportingStill = false;
-    stillExport.disabled = false;
-  }
-}
-window.exportHighQualityStill = exportHighQualityStill;
-stillExport.addEventListener("click", async () => {
-  try {
-    await exportHighQualityStill({
-      longEdge: Number(stillPanel.querySelector("#still-resolution").value),
-      masked: stillPanel.querySelector("#still-masked").checked,
-      supersample: true
-    });
-  } catch (error) {
-    console.error("High-quality export failed:", error);
-    stillStatus.textContent = `Export failed: ${error.message}`;
-  }
-});
+window.exportHighQualityStill = stillExportController.exportHighQualityStill;
 
 // Resize
 new ResizeObserver(() => {
-  if (exportingStill) return;
+  if (stillExportController.isExporting) return;
   const width = viewer.clientWidth;
   const height = viewer.clientHeight;
   if (width <= 0 || height <= 0) return;
@@ -2337,7 +2694,7 @@ new ResizeObserver(() => {
 
 // Render loop
 renderer.setAnimationLoop(() => {
-  if (exportingStill) return;
+  if (stillExportController.isExporting) return;
   const frameTime = performance.now();
   const frameDelta = previousFrameTime === null ? 0 : (frameTime - previousFrameTime) / 1000;
   previousFrameTime = frameTime;
@@ -2380,6 +2737,56 @@ renderer.setAnimationLoop(() => {
   updateDistanceDof(frameTime);
   localReflections?.update(frameTime);
   composer.render();
+  if (reflectionOrbEnabled && reflectionOrbScene && reflectionOrbCamera) {
+    const viewportSize = renderer.getSize(new THREE.Vector2());
+    const orbSize = Math.min(120, Math.max(80, Math.round(Math.min(viewportSize.x, viewportSize.y) * 0.18)));
+    const margin = 16;
+    const previewGap = 8;
+    const previewWidth = Math.min(160, Math.max(112, Math.round(orbSize * 1.2)));
+    const previewHeight = Math.round(previewWidth / 2);
+    const x = viewportSize.x - orbSize - margin;
+    const y = margin;
+    const previewX = x - previewGap - previewWidth;
+    const previewY = margin + Math.round((orbSize - previewHeight) / 2);
+    const previousAutoClear = renderer.autoClear;
+    renderer.setRenderTarget(null);
+    renderer.setScissorTest(true);
+    renderer.setScissor(x, y, orbSize, orbSize);
+    renderer.setViewport(x, y, orbSize, orbSize);
+    renderer.clearDepth();
+    renderer.autoClear = false;
+    reflectionOrbScene.environment = scene.environment;
+    reflectionOrbScene.environmentIntensity = scene.environmentIntensity;
+    reflectionOrbScene.environmentRotation.copy(scene.environmentRotation);
+    try {
+      renderer.render(reflectionOrbScene, reflectionOrbCamera);
+      if (reflectionMapScene && reflectionMapCamera && reflectionMap) {
+        if (reflectionMapSource !== scene.environment) {
+          reflectionMapTexture?.dispose();
+          reflectionMapSource = scene.environment;
+          reflectionMapTexture = scene.environment?.clone() ?? null;
+          if (reflectionMapTexture) {
+            reflectionMapTexture.mapping = THREE.UVMapping;
+            reflectionMapTexture.wrapS = THREE.RepeatWrapping;
+            reflectionMapTexture.offset.set(0, 0);
+            reflectionMapTexture.needsUpdate = true;
+          }
+          reflectionMap.material.map = reflectionMapTexture;
+          reflectionMap.material.needsUpdate = true;
+        }
+        if (reflectionMapTexture) {
+          renderer.setScissor(previewX, previewY, previewWidth, previewHeight);
+          renderer.setViewport(previewX, previewY, previewWidth, previewHeight);
+          renderer.clearDepth();
+          renderer.render(reflectionMapScene, reflectionMapCamera);
+        }
+      }
+    } finally {
+      renderer.autoClear = previousAutoClear;
+      renderer.setScissorTest(false);
+      renderer.setViewport(0, 0, viewportSize.x, viewportSize.y);
+    }
+  }
   if (modelReadyForReveal) {
     modelReadyForReveal = false;
     loadingScreen.ready();
@@ -2389,10 +2796,23 @@ renderer.setAnimationLoop(() => {
 
 // Release hotspot DOM and animation bindings during Vite hot replacement.
 if (import.meta.hot) import.meta.hot.dispose(() => {
+  if (dynamicHdrMarkUpdateFrame) cancelAnimationFrame(dynamicHdrMarkUpdateFrame);
+  if (dynamicHdrMarkSaveTimer !== null) saveDynamicHdrMarkEdits();
+  if (dynamicHdrProbeRefreshTimer !== null) clearTimeout(dynamicHdrProbeRefreshTimer);
   doorControls?.dispose();
   greenStudio?.dispose();
   loadingScreen.dispose();
-  stillButton.remove();
-  stillPanel.remove();
+  if (reflectionOrbVisibilityHandler) {
+    window.removeEventListener("porsche-admin-visibility", reflectionOrbVisibilityHandler);
+  }
+  reflectionOrb?.geometry.dispose();
+  reflectionOrb?.material.dispose();
+  reflectionMap?.geometry.dispose();
+  reflectionMap?.material.map?.dispose();
+  reflectionMap?.material.dispose();
+  reflectionMapScene?.children[0]?.geometry.dispose();
+  reflectionMapScene?.children[0]?.material.dispose();
+  dynamicHdrMarkEditor.remove();
+  stillExportController.dispose();
   delete window.exportHighQualityStill;
 });

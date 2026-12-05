@@ -1,7 +1,12 @@
 import * as THREE from "three";
 
 export const GREEN_STUDIO = "green-studio";
-export const STUDIO_REVISION = "dynamic-studio-neutral-white-light-test-v4";
+export const STUDIO_REVISION = "dynamic-studio-neutral-white-lateral-mirror-editable-dark-features-v11";
+export const DYNAMIC_HDR_MARK_DEFAULTS = Object.freeze({
+  broadShadow: Object.freeze({ u: 0.48, v: 0.53, width: 0.035, height: 0.14, strength: 0.96, blur: 0.5 }),
+  centerStand: Object.freeze({ u: 0.71, v: 0.58, width: 0.012, height: 0.22, strength: 0.96, blur: 0.5 }),
+  sideStand: Object.freeze({ u: 0.59, v: 0.70, width: 0.014, height: 0.16, strength: 0.96, blur: 0.5 }),
+});
 
 // Reference wall palette with a greener floor grade.
 const palette = {
@@ -183,23 +188,39 @@ function softbox(direction, up, width, height, rgb, power) {
   return { normal, right, vertical, width, height, rgb: new THREE.Vector3(...rgb), power };
 }
 
-function makeLighting() {
+function makeLighting(existing, marks = DYNAMIC_HDR_MARK_DEFAULTS) {
   // Neutral-light comparison: pure white fill and softboxes. Their positions,
   // sizes and strengths stay intact, but no hue enters the reflection map.
   const fillLevel = 1.0;
   const white = [1, 1, 1];
+  // Keep the copied source half fixed in texture space; the scene rotation
+  // rotates the completed environment, rather than changing which half is copied.
+  const mirrorNormal = new THREE.Vector3(1, 0, 0);
   const boxes = [
-    softbox([0.08, 1, -0.25], [0, 0, 1], 1.10, 0.42, white, 3.8),
+    softbox([0.08, 1, 0], [0, 0, 1], 1.10, 0.42, white, 3.8),
     softbox([-0.55, 0.30, -1], [0, 1, 0], 0.78, 0.32, white, 2.9),
     softbox([0.90, 0.24, 0.32], [0, 1, 0], 0.50, 0.65, white, 1.35),
   ];
   const direction = new THREE.Vector3();
   const color = new THREE.Vector3();
+  const wrappedUDistance = (u, center) => {
+    const distance = Math.abs(u - center);
+    return Math.min(distance, 1 - distance);
+  };
+  const markFalloff = (distance, edgeStart, edgeEnd, blur) => {
+    if (blur === 0) return distance < edgeEnd ? 1 : 0;
+    const transition = (edgeEnd - edgeStart) * blur * 2;
+    return 1 - THREE.MathUtils.smoothstep(distance, Math.max(0, edgeEnd - transition), edgeEnd);
+  };
   const texture = halfFloatTexture(512, 256, (u, v) => {
     const phi = (u - 0.5) * Math.PI * 2;
     const elevation = (v - 0.5) * Math.PI;
     const ring = Math.cos(elevation);
     direction.set(Math.cos(phi) * ring, Math.sin(elevation), Math.sin(phi) * ring);
+    // Mirroring U alone flips front/back. Reflect across the car's lateral plane
+    // so the lighting also reads as left/right symmetry in the car reflections.
+    const side = direction.dot(mirrorNormal);
+    if (side < 0) direction.addScaledVector(mirrorNormal, -2 * side);
     const fill = 0.14 + 0.09 * Math.max(0, direction.y);
     color.setScalar(fill * fillLevel);
     for (const box of boxes) {
@@ -211,15 +232,47 @@ function makeLighting() {
         * (1 - THREE.MathUtils.smoothstep(tall, 0.45, 1.25));
       color.addScaledVector(box.rgb, shape * box.power);
     }
+    // Match the Light HDR shadows and stands; the source half is mirrored above.
+    const mapU = (Math.atan2(direction.z, direction.x) / (Math.PI * 2) + 1.5) % 1;
+    const mapV = Math.asin(THREE.MathUtils.clamp(direction.y, -1, 1)) / Math.PI + 0.5;
+    const broadDistance = Math.hypot(
+      wrappedUDistance(mapU, marks.broadShadow.u) / marks.broadShadow.width,
+      (mapV - marks.broadShadow.v) / marks.broadShadow.height,
+    );
+    const broadShadow = markFalloff(broadDistance, 0.45, 1, marks.broadShadow.blur)
+      * marks.broadShadow.strength;
+    const centerStand = markFalloff(
+      wrappedUDistance(mapU, marks.centerStand.u),
+      marks.centerStand.width / 3,
+      marks.centerStand.width,
+      marks.centerStand.blur,
+    ) * markFalloff(
+      Math.abs(mapV - marks.centerStand.v),
+      marks.centerStand.height * (0.18 / 0.22),
+      marks.centerStand.height,
+      marks.centerStand.blur,
+    ) * marks.centerStand.strength;
+    const sideStand = markFalloff(
+      wrappedUDistance(mapU, marks.sideStand.u),
+      marks.sideStand.width * (0.006 / 0.014),
+      marks.sideStand.width,
+      marks.sideStand.blur,
+    ) * markFalloff(
+      Math.abs(mapV - marks.sideStand.v),
+      marks.sideStand.height * (0.11 / 0.16),
+      marks.sideStand.height,
+      marks.sideStand.blur,
+    ) * marks.sideStand.strength;
+    color.multiplyScalar(1 - Math.max(broadShadow, centerStand, sideStand));
     return color;
-  });
+  }, existing);
   texture.mapping = THREE.EquirectangularReflectionMapping;
   return texture;
 }
 
-export function createGreenStudio() {
+export function createGreenStudio(marks = DYNAMIC_HDR_MARK_DEFAULTS) {
   const backdrop = makeBackdrop();
-  const lighting = makeLighting();
+  let lighting = makeLighting(undefined, marks);
   const material = new THREE.ShaderMaterial({
     // The projected shadow planes are fractions of a millimeter above
     // this opaque floor. Bias only its depth to keep them visible at grazing angles.
@@ -264,6 +317,9 @@ export function createGreenStudio() {
     backdrop, floor,
     get lighting() { return lighting; },
     get paintHex() { return "#" + lastPaintKey.toString(16).padStart(6, "0"); },
+    setLightingMarks(nextMarks) {
+      makeLighting(lighting, nextMarks);
+    },
     setPaint(paint, brightWhite = false) {
       const key = paint == null ? forestPaint.getHex() : new THREE.Color(paint).getHex();
       if (key === lastPaintKey && brightWhite === lastBrightWhite) return;
