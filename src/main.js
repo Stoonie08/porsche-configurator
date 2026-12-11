@@ -328,14 +328,16 @@ function isolateReflectiveDetails(root) {
       if (!material?.isMeshStandardMaterial) return material;
       const partName = `${object.name} ${material.name}`;
       const matchesDetail = reflectiveDetailNames.test(partName) || crestMaterialName.test(material.name);
-      if (!isChromeDetail(object, material)
-        && (!matchesDetail || reflectiveDetailExclude.test(partName))) return material;
+      const chrome = isChromeDetail(object, material);
+      if (!chrome && (!matchesDetail || reflectiveDetailExclude.test(partName))) return material;
       if (material.userData?.neutralDetailReflection) {
+        material.userData.chromeReflection = chrome;
         neutralDetailMaterials.add(material);
         return material;
       }
       const isolated = material.clone();
       isolated.userData.neutralDetailReflection = true;
+      isolated.userData.chromeReflection = chrome;
       if (crestMaterialName.test(material.name)) {
         const originalOnBeforeCompile = isolated.onBeforeCompile;
         isolated.onBeforeCompile = (shader, renderer) => {
@@ -362,7 +364,10 @@ function updateNeutralDetailReflections() {
   for (const material of neutralDetailMaterials) {
     // Keep the original scene environment until the neutral HDRI has loaded.
     // Never replace a valid reflection with an empty/black environment.
-    material.envMap = backgroundMode === GREEN_STUDIO && panorama ? panorama : null;
+    const useOriginalPanorama = backgroundMode === GREEN_STUDIO || material.userData.chromeReflection;
+    const envMap = useOriginalPanorama ? panorama : null;
+    if (material.envMap === envMap) continue;
+    material.envMap = envMap;
     material.needsUpdate = true;
   }
 }
@@ -493,6 +498,7 @@ function applyTimeVariant() {
   timeVariants?.apply(timeOfDay);
   wheelVariantController?.apply(selectedWheelOption);
   if (timeVariants) refreshTimePaintMaterials();
+  applyGlbEmissiveIntensity();
   updateDynamicCrestMetalness();
 }
 let groundMaterial = null;
@@ -1402,6 +1408,84 @@ cabinFillSlider.addEventListener("input", () => {
 });
 cabinFillLabel.append(cabinFillOutput, cabinFillSlider);
 hdriControls.insertBefore(cabinFillLabel, document.querySelector("#dev-fine-adjustments"));
+
+const originalEmissiveIntensities = new WeakMap();
+const emissiveControls = document.createElement("div");
+emissiveControls.innerHTML = `
+  <label for="glb-emissive-intensity">GLB emissive intensity
+    <output for="glb-emissive-intensity">100%</output>
+    <input id="glb-emissive-intensity" type="range" min="0" max="5" step="0.01" value="1">
+  </label>
+  <button type="button">Reset emissive intensity</button>
+`;
+emissiveControls.hidden = true;
+const emissiveSlider = emissiveControls.querySelector("input");
+const emissiveOutput = emissiveControls.querySelector("output");
+
+function applyGlbEmissiveIntensity() {
+  if (!timeVariantRoot) return;
+  const multiplier = emissiveSlider.valueAsNumber;
+  let hasEmissiveMaterials = false;
+  timeVariantRoot.traverse((object) => {
+    if (!object.isMesh) return;
+    const materials = Array.isArray(object.material) ? object.material : [object.material];
+    for (const material of materials) {
+      const color = material?.emissive;
+      if (!color || !(color.r || color.g || color.b)) continue;
+      hasEmissiveMaterials = true;
+      if (!originalEmissiveIntensities.has(material)) {
+        originalEmissiveIntensities.set(material, material.emissiveIntensity);
+      }
+      material.emissiveIntensity = originalEmissiveIntensities.get(material) * multiplier;
+    }
+  });
+  emissiveControls.hidden = !hasEmissiveMaterials;
+  emissiveOutput.textContent = `${Math.round(multiplier * 100)}%`;
+}
+
+emissiveSlider.addEventListener("input", applyGlbEmissiveIntensity);
+emissiveControls.querySelector("button").addEventListener("click", () => {
+  emissiveSlider.value = "1";
+  applyGlbEmissiveIntensity();
+});
+hdriControls.insertBefore(emissiveControls, document.querySelector("#dev-fine-adjustments"));
+
+const bloomThresholdLabel = document.createElement("label");
+bloomThresholdLabel.htmlFor = "bloom-threshold";
+bloomThresholdLabel.innerHTML = `
+  Bloom threshold (Night)
+  <output for="bloom-threshold"></output>
+  <input id="bloom-threshold" type="range" min="0" max="5" step="0.05">
+`;
+const bloomThresholdSlider = bloomThresholdLabel.querySelector("input");
+const bloomThresholdOutput = bloomThresholdLabel.querySelector("output");
+bloomThresholdSlider.value = String(headlightBloomSettings.threshold);
+bloomThresholdOutput.textContent = headlightBloomSettings.threshold.toFixed(2);
+bloomThresholdSlider.addEventListener("input", () => {
+  const { threshold } = window.setHeadlightBloom({ threshold: bloomThresholdSlider.valueAsNumber });
+  bloomThresholdOutput.textContent = threshold.toFixed(2);
+});
+hdriControls.insertBefore(bloomThresholdLabel, document.querySelector("#dev-fine-adjustments"));
+
+let directionalLightScale = 0.5;
+const directionalLightLabel = document.createElement("label");
+directionalLightLabel.htmlFor = "directional-light-intensity";
+directionalLightLabel.innerHTML = `
+  Studio directional lights
+  <output for="directional-light-intensity">50%</output>
+  <input id="directional-light-intensity" type="range" min="0" max="1" step="0.01" value="0.5">
+`;
+const directionalLightSlider = directionalLightLabel.querySelector("input");
+const directionalLightOutput = directionalLightLabel.querySelector("output");
+directionalLightSlider.addEventListener("input", () => {
+  directionalLightScale = directionalLightSlider.valueAsNumber;
+  updateStudioDirectionalLights();
+});
+hdriControls.insertBefore(directionalLightLabel, document.querySelector("#dev-fine-adjustments"));
+
+
+
+
 const tireParallax = createTireParallax(
   `${import.meta.env.BASE_URL}images/wheels/tire-height.png`,
   () => tireParallaxToggle.checked ? 0.012 : 0,
@@ -1455,7 +1539,7 @@ try {
 void selectHdri(initialHdri, true);
 
 // Directional light
-const sun = new THREE.DirectionalLight(0xffffff, 3);
+const sun = new THREE.DirectionalLight(0xffffff, 0);
 
 sun.position.set(3, 6, 4);
 sun.castShadow = true;
@@ -1565,6 +1649,17 @@ function createWheelFill(bounds) {
   }
 }
 
+function updateStudioDirectionalLights() {
+  const night = timeOfDay === "night";
+  const scale = night ? 0 : directionalLightScale;
+  const keyIntensity = backgroundMode === GREEN_STUDIO ? 0.4 : 0.05;
+  sun.intensity = keyIntensity * scale;
+  topSun.intensity = 0.2 * scale;
+  oppositeSun.intensity = 0.05 * scale;
+  directionalLightSlider.disabled = night;
+  directionalLightOutput.textContent = night ? "Off in Night mode" : `${Math.round(scale * 100)}%`;
+}
+
 function applyStudioPreset() {
   applyHdrRotation();
   syncHdrRotationControls();
@@ -1572,7 +1667,7 @@ function applyStudioPreset() {
   const green = backgroundMode === GREEN_STUDIO;
   localReflections?.setEnabled(green);
   if (green) localReflections?.refresh();
-  topSun.intensity = 0.2;
+  updateStudioDirectionalLights();
   topSun.castShadow = green;
   const night = timeOfDay === "night";
   wheelFill.visible = false;
@@ -1580,7 +1675,6 @@ function applyStudioPreset() {
   topSun.shadow.intensity = sun.shadow.intensity;
   topSun.shadow.normalBias = green ? 0.025 : 0.012;
   topSun.shadow.bias = green ? -0.00005 : -0.0001;
-  oppositeSun.intensity = 0.05;
   oppositeSun.castShadow = true;
   oppositeSun.shadow.intensity = sun.shadow.intensity;
   updateDynamicCrestMetalness();
@@ -1603,7 +1697,6 @@ function applyStudioPreset() {
     }
     syncStudioPaint();
     scene.background = greenStudio.backdrop;
-    sun.intensity = night ? 0 : 0.40;
     updateGreenExposure();
   } else {
     delete renderer.domElement.dataset.dynamicStudio;
@@ -1616,7 +1709,6 @@ function applyStudioPreset() {
     scene.backgroundIntensity = darkStudio ? 0.08 : (night ? 0.12 : 0.3);
     // Night mode uses the darkened HDRI only for the Light studio.
     scene.environmentIntensity = night ? 0.2 : 0.5;
-    sun.intensity = 0.05;
   }
   if (groundMesh) {
     groundMesh.visible = !green;
@@ -3006,6 +3098,9 @@ if (import.meta.hot) import.meta.hot.dispose(() => {
   tireParallax.dispose();
   tireParallaxLabel.remove();
   cabinFillLabel.remove();
+  emissiveControls.remove();
+  bloomThresholdLabel.remove();
+  directionalLightLabel.remove();
   stillExportController.dispose();
   delete window.exportHighQualityStill;
 });

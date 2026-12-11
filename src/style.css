@@ -540,7 +540,7 @@ h2 {
   padding: 8px 5px;
   text-align: left;
 }
-.option-card svg {
+.option-card svg:not(.paint-lettering) {
   width: 100%;
   height: 64px;
   fill: none;
@@ -585,13 +585,21 @@ h2 {
 .seat-coming-soon {
   position: absolute;
   width: 125%;
-  padding: 4px 0;
-  background: #202020;
-  color: #fff;
-  font-size: 10px;
-  font-weight: 700;
-  text-align: center;
+  display: grid;
+  place-items: center;
+  padding: 7px 0;
+  background: rgb(255 255 255 / 62%);
+  border-block: 1px solid rgb(255 255 255 / 42%);
+  -webkit-backdrop-filter: blur(8px) saturate(125%);
+  backdrop-filter: blur(8px) saturate(125%);
+  color: #202020;
   transform: rotate(-15deg);
+}
+.seat-coming-soon .paint-lettering {
+  display: block;
+  width: 53%;
+  max-width: 205px;
+  height: auto;
 }
 .option-card strong {
   display: block;
@@ -777,7 +785,7 @@ dialog::backdrop {
     grid-row: span 2;
     height: 55px;
   }
-  .option-card svg {
+  .option-card svg:not(.paint-lettering) {
     grid-row: span 2;
     height: 50px;
   }
@@ -1215,7 +1223,7 @@ html[data-theme="dark"] .dev-content select {
   background: var(--theme-control); color: var(--theme-text); border-color: var(--theme-border);
 }
 html[data-theme="dark"] #dev-panel :is(.scene-advanced, #dof-controls) { border-color: var(--theme-border); }
-html[data-theme="dark"] .option-card svg { background: #292d31; stroke: #c5ced0; }
+html[data-theme="dark"] .option-card svg:not(.paint-lettering) { background: #292d31; stroke: #c5ced0; }
 html[data-theme="dark"] .option-card[aria-pressed="true"] {
   border-color: var(--option-selected); box-shadow: inset 0 0 0 1px var(--option-selected);
 }

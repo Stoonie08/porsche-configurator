@@ -687,7 +687,7 @@ export function createUI() {
     button.innerHTML = `
       <span class="seat-option-preview">
         <img src="${seatImage}" alt="" width="1200" height="600" loading="lazy" decoding="async">
-        ${available ? "" : '<span class="seat-coming-soon">Coming soon</span>'}
+        ${available ? "" : `<span class="seat-coming-soon" role="img" aria-label="Coming soon">${paintLettering("Coming soon")}</span>`}
       </span>
       <strong></strong>
     `;
@@ -696,6 +696,7 @@ export function createUI() {
       button.onclick = () => {
         state.seats = name;
         refresh();
+        document.querySelector('#views .view-button[aria-label="Front Seats view"]')?.click();
       };
     }
     seatOptions.append(button);
