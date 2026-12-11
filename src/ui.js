@@ -293,16 +293,18 @@ export function createUI() {
         <p class="subtitle">A study in personal expression.</p>
 
         <details open class="option-section paint-section">
-          <summary>
-            Exterior colors
-            <span id="paint-label" class="paint-summary-label">White</span>
-          </summary>
+          <summary>Exterior colors</summary>
 
           <div class="paint-layout">
             <p class="group-label">Essentials</p>
             <div id="paint-swatches"></div>
-            <p id="paint-help" class="note">Loading paint material…</p>
-
+            <div class="paint-caption">
+              <div class="paint-summary-color">
+                <span id="paint-label">White</span>
+                <div id="paint-label-art">${paintLettering("White")}</div>
+              </div>
+              <p id="paint-help" class="note">Loading paint material…</p>
+            </div>
           </div>
         </details>
 
@@ -328,10 +330,6 @@ export function createUI() {
 
           <div id="seat-options" class="cards"></div>
 
-          <p class="note">
-            Alternate designs are UI placeholders.
-            The 3D seats stay unchanged.
-          </p>
         </details>
 
         <section class="build-summary">
@@ -462,7 +460,12 @@ export function createUI() {
     selectionList(document.querySelector("#selection-list"));
     selectionList(document.querySelector("#dialog-selection"));
 
-    document.querySelector("#paint-label").textContent = state.paint === "Original" ? "White" : state.paint;
+    const paintName = state.paint === "Original" ? "White" : state.paint;
+    const paintLabel = document.querySelector("#paint-label");
+    if (paintLabel.textContent !== paintName) {
+      paintLabel.textContent = paintName;
+      document.querySelector("#paint-label-art").innerHTML = paintLettering(paintName);
+    }
     document.querySelector("#wheel-label").textContent = state.wheels;
     document.querySelector("#seat-label").textContent = state.seats;
 
@@ -486,7 +489,6 @@ export function createUI() {
     const label = name === "Original" ? "White" : name;
     button.title = label;
     button.setAttribute("aria-label", label);
-    button.innerHTML = paintLettering(label);
 
     button.onclick = () => {
       applyPaint(name);
@@ -672,55 +674,33 @@ export function createUI() {
     document.querySelector("#wheel-options").append(button);
   });
 
-  // Seat placeholder artwork
-  const seatIcon = `
-    <svg viewBox="0 0 100 70" aria-hidden="true">
-      <path d="
-        M42 8h18l4 9-5 5 4 24 13 7-3 9H32l-5-10
-        7-11 2-19-3-6z
-        M36 25h22
-        M34 44l24 3
-        M33 53h33
-      "/>
-    </svg>
-  `;
-
-  const placeholderGroups = [
-    [
-      "seats",
-      "seat-options",
-      ["Original seats", "Sport seats", "Bucket seats"],
-      seatIcon,
-    ],
-  ];
-
-  placeholderGroups.forEach(([key, id, names, icon]) => {
-    names.forEach((name, index) => {
-      const button = document.createElement("button");
-
-      button.className = "option-card";
-      button.dataset.selection = key;
-      button.dataset.value = name;
-
-      button.innerHTML = `
-        ${icon}
-        <strong></strong>
-        <small></small>
-      `;
-
-      button.querySelector("strong").textContent = name;
-      button.querySelector("small").textContent = index
-        ? "Preview unavailable"
-        : "Current model";
-
+  const seatImage = `${import.meta.env.BASE_URL}images/seats/original-seats.webp`;
+  const seatOptions = document.querySelector("#seat-options");
+  for (const name of ["Original seats", "Sport seats", "Bucket seats"]) {
+    const available = name === "Original seats";
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "option-card seat-card";
+    button.dataset.selection = "seats";
+    button.dataset.value = name;
+    button.disabled = !available;
+    button.innerHTML = `
+      <span class="seat-option-preview">
+        <img src="${seatImage}" alt="" width="1200" height="600" loading="lazy" decoding="async">
+        ${available ? "" : `<span class="seat-coming-soon" role="img" aria-label="Coming soon">${paintLettering("Coming soon")}</span>`}
+      </span>
+      <strong></strong>
+    `;
+    button.querySelector("strong").textContent = name;
+    if (available) {
       button.onclick = () => {
-        state[key] = name;
+        state.seats = name;
         refresh();
+        document.querySelector('#views .view-button[aria-label="Front Seats view"]')?.click();
       };
-
-      document.getElementById(id).append(button);
-    });
-  });
+    }
+    seatOptions.append(button);
+  }
 
   // Camera buttons
   const viewNames = ["Overview", "Rear", "Side", "Tire", "Front", "Top", "Dashboard", "Front Seats", "Back Seats"];

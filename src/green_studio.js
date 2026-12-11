@@ -1,12 +1,33 @@
 import * as THREE from "three";
 
 export const GREEN_STUDIO = "green-studio";
-export const STUDIO_REVISION = "dynamic-studio-neutral-white-lateral-mirror-editable-dark-features-v11";
-export const DYNAMIC_HDR_MARK_DEFAULTS = Object.freeze({
-  broadShadow: Object.freeze({ u: 0.48, v: 0.53, width: 0.035, height: 0.14, strength: 0.96, blur: 0.5 }),
-  centerStand: Object.freeze({ u: 0.71, v: 0.58, width: 0.012, height: 0.22, strength: 0.96, blur: 0.5 }),
-  sideStand: Object.freeze({ u: 0.59, v: 0.70, width: 0.014, height: 0.16, strength: 0.96, blur: 0.5 }),
-});
+export const STUDIO_REVISION = "dynamic-studio-reference-panorama-v15";
+export const HDR_TILT_DEFAULTS = Object.freeze({ x: -35, z: 89 });
+// Panorama coordinates are measured from the lower-left corner of the reference.
+const hdrFeatures = {
+  topBand: { u: 0.5, v: 0.96, width: 0.5, height: 0.075, level: 3.4, shape: "band" },
+  bottomBand: { u: 0.5, v: 0.04, width: 0.5, height: 0.075, level: 3.4, shape: "band" },
+  leftPanel: { u: 0.215, v: 0.5, width: 0.30, height: 0.36, level: 0.28, shape: "panel" },
+  rightPanel: { u: 0.805, v: 0.5, width: 0.235, height: 0.36, level: 0.28, shape: "panel" },
+  whiteInset: { u: 0.265, v: 0.50, width: 0.044, height: 0.164, level: 3.4 },
+  leftEdge: { u: 0.038, v: 0.50, width: 0.012, height: 0.112, level: 0.015 },
+  leftPanelEnd: { u: 0.486, v: 0.50, width: 0.017, height: 0.124, level: 0.015 },
+  firstStand: { u: 0.607, v: 0.50, width: 0.010, height: 0.33, level: 0.015 },
+  secondStand: { u: 0.656, v: 0.50, width: 0.008, height: 0.215, level: 0.015 },
+  thirdStand: { u: 0.718, v: 0.50, width: 0.008, height: 0.25, level: 0.015 },
+  fourthStand: { u: 0.796, v: 0.50, width: 0.011, height: 0.282, level: 0.015 },
+  rightUpper: { u: 0.914, v: 0.71, width: 0.009, height: 0.085, level: 0.015 },
+  rightLower: { u: 0.914, v: 0.29, width: 0.009, height: 0.085, level: 0.015 },
+};
+
+export const DYNAMIC_HDR_SOFTBOX_KEYS = Object.freeze(
+  Object.keys(hdrFeatures).filter(key => hdrFeatures[key].level > 1),
+);
+export const DYNAMIC_HDR_MARK_DEFAULTS = Object.freeze(Object.fromEntries(
+  Object.entries(hdrFeatures).map(([name, { u, v, width, height, shape, level }]) => [
+    name, Object.freeze({ u, v, width, height, value: level, strength: 1, blur: shape === "panel" ? 0.35 : 0.16 }),
+  ]),
+));
 
 // Reference wall palette with a greener floor grade.
 const palette = {
@@ -181,98 +202,100 @@ function makeBackdrop(colors = palette, existing) {
   }, existing);
 }
 
-function softbox(direction, up, width, height, rgb, power) {
-  const normal = new THREE.Vector3(...direction).normalize();
-  const right = new THREE.Vector3(...up).cross(normal).normalize();
-  const vertical = normal.clone().cross(right);
-  return { normal, right, vertical, width, height, rgb: new THREE.Vector3(...rgb), power };
+function blurPanorama(sample, width, height, amount) {
+  const radius = Math.max(1, Math.round(amount * 18));
+  let input = new Float32Array(width * height);
+  let output = new Float32Array(input.length);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      input[y * width + x] = sample((x + 0.5) / width, (y + 0.5) / height);
+    }
+  }
+
+  // Repeat running box filters for a soft falloff. Wrap the panorama seam.
+  for (const horizontal of [true, false, true, false]) {
+    const lineLength = horizontal ? width : height;
+    const lineCount = horizontal ? height : width;
+    const step = horizontal ? 1 : width;
+    for (let line = 0; line < lineCount; line++) {
+      const start = horizontal ? line * width : line;
+      const at = horizontal
+        ? index => (index + lineLength) % lineLength
+        : index => Math.max(0, Math.min(lineLength - 1, index));
+      let sum = 0;
+      for (let i = -radius; i <= radius; i++) sum += input[start + at(i) * step];
+      for (let i = 0; i < lineLength; i++) {
+        output[start + i * step] = sum / (radius * 2 + 1);
+        sum += input[start + at(i + radius + 1) * step] - input[start + at(i - radius) * step];
+      }
+    }
+    [input, output] = [output, input];
+  }
+
+  return (u, v) => {
+    const x = u * width - 0.5;
+    const y = THREE.MathUtils.clamp(v * height - 0.5, 0, height - 1);
+    const x0 = Math.floor(x);
+    const y0 = Math.floor(y);
+    const left = (x0 + width) % width;
+    const right = (x0 + 1) % width;
+    const next = Math.min(y0 + 1, height - 1);
+    const top = THREE.MathUtils.lerp(input[y0 * width + left], input[y0 * width + right], x - x0);
+    const bottom = THREE.MathUtils.lerp(input[next * width + left], input[next * width + right], x - x0);
+    return THREE.MathUtils.lerp(top, bottom, y - y0);
+  };
 }
 
-function makeLighting(existing, marks = DYNAMIC_HDR_MARK_DEFAULTS) {
-  // Neutral-light comparison: pure white fill and softboxes. Their positions,
-  // sizes and strengths stay intact, but no hue enters the reflection map.
-  const fillLevel = 1.0;
-  const white = [1, 1, 1];
-  // Keep the copied source half fixed in texture space; the scene rotation
-  // rotates the completed environment, rather than changing which half is copied.
-  const mirrorNormal = new THREE.Vector3(1, 0, 0);
-  const boxes = [
-    softbox([0.08, 1, 0], [0, 0, 1], 1.10, 0.42, white, 3.8),
-    softbox([-0.55, 0.30, -1], [0, 1, 0], 0.78, 0.32, white, 2.9),
-    softbox([0.90, 0.24, 0.32], [0, 1, 0], 0.50, 0.65, white, 1.35),
-  ];
+function makeLighting(existing, marks, rotation) {
+  const mirrorNormal = new THREE.Vector3(1, 0, 0).applyQuaternion(
+    new THREE.Quaternion().setFromEuler(rotation).invert(),
+  );
   const direction = new THREE.Vector3();
   const color = new THREE.Vector3();
-  const wrappedUDistance = (u, center) => {
-    const distance = Math.abs(u - center);
-    return Math.min(distance, 1 - distance);
-  };
-  const markFalloff = (distance, edgeStart, edgeEnd, blur) => {
-    if (blur === 0) return distance < edgeEnd ? 1 : 0;
-    const transition = (edgeEnd - edgeStart) * blur * 2;
-    return 1 - THREE.MathUtils.smoothstep(distance, Math.max(0, edgeEnd - transition), edgeEnd);
-  };
-  const texture = halfFloatTexture(512, 256, (u, v) => {
+  const features = Object.entries(hdrFeatures).map(
+    ([key, {shape}]) => ({shape, ...marks[key]}),
+  );
+
+  function sampleLayout(u, v) {
+    let luminance = 1.35;
+    for (const feature of features) {
+      const dx = Math.abs(u - feature.u);
+      const dy = Math.abs(v - feature.v);
+      if (dx >= feature.width || dy >= feature.height) continue;
+      const x = dx / feature.width;
+      const y = dy / feature.height;
+      // Rounded panels, with squarer ends on the narrow strip lights and stands.
+      const distance = feature.shape === "panel"
+        ? Math.sqrt(x * x + y * y * y * y)
+        : Math.max(x, y, (x + y) * 0.58);
+      const coverage = feature.blur === 0 ? Number(distance < 1)
+        : 1 - THREE.MathUtils.smoothstep(distance, 1 - feature.blur, 1);
+      const strength = coverage * feature.strength;
+      luminance = Math.max(0, THREE.MathUtils.lerp(luminance, feature.value, strength));
+    }
+    return luminance;
+  }
+
+  const width = 512;
+  const height = 256;
+  const sample = marks.overallBlur > 0 ? blurPanorama(sampleLayout, width, height, marks.overallBlur) : sampleLayout;
+  const texture = halfFloatTexture(width, height, (u, v) => {
     const phi = (u - 0.5) * Math.PI * 2;
     const elevation = (v - 0.5) * Math.PI;
     const ring = Math.cos(elevation);
     direction.set(Math.cos(phi) * ring, Math.sin(elevation), Math.sin(phi) * ring);
-    // Mirroring U alone flips front/back. Reflect across the car's lateral plane
-    // so the lighting also reads as left/right symmetry in the car reflections.
-    const side = direction.dot(mirrorNormal);
-    if (side < 0) direction.addScaledVector(mirrorNormal, -2 * side);
-    const fill = 0.14 + 0.09 * Math.max(0, direction.y);
-    color.setScalar(fill * fillLevel);
-    for (const box of boxes) {
-      const facing = direction.dot(box.normal);
-      if (facing <= 0) continue;
-      const across = Math.abs(direction.dot(box.right) / (facing * box.width));
-      const tall = Math.abs(direction.dot(box.vertical) / (facing * box.height));
-      const shape = (1 - THREE.MathUtils.smoothstep(across, 0.45, 1.25))
-        * (1 - THREE.MathUtils.smoothstep(tall, 0.45, 1.25));
-      color.addScaledVector(box.rgb, shape * box.power);
-    }
-    // Match the Light HDR shadows and stands; the source half is mirrored above.
-    const mapU = (Math.atan2(direction.z, direction.x) / (Math.PI * 2) + 1.5) % 1;
-    const mapV = Math.asin(THREE.MathUtils.clamp(direction.y, -1, 1)) / Math.PI + 0.5;
-    const broadDistance = Math.hypot(
-      wrappedUDistance(mapU, marks.broadShadow.u) / marks.broadShadow.width,
-      (mapV - marks.broadShadow.v) / marks.broadShadow.height,
-    );
-    const broadShadow = markFalloff(broadDistance, 0.45, 1, marks.broadShadow.blur)
-      * marks.broadShadow.strength;
-    const centerStand = markFalloff(
-      wrappedUDistance(mapU, marks.centerStand.u),
-      marks.centerStand.width / 3,
-      marks.centerStand.width,
-      marks.centerStand.blur,
-    ) * markFalloff(
-      Math.abs(mapV - marks.centerStand.v),
-      marks.centerStand.height * (0.18 / 0.22),
-      marks.centerStand.height,
-      marks.centerStand.blur,
-    ) * marks.centerStand.strength;
-    const sideStand = markFalloff(
-      wrappedUDistance(mapU, marks.sideStand.u),
-      marks.sideStand.width * (0.006 / 0.014),
-      marks.sideStand.width,
-      marks.sideStand.blur,
-    ) * markFalloff(
-      Math.abs(mapV - marks.sideStand.v),
-      marks.sideStand.height * (0.11 / 0.16),
-      marks.sideStand.height,
-      marks.sideStand.blur,
-    ) * marks.sideStand.strength;
-    color.multiplyScalar(1 - Math.max(broadShadow, centerStand, sideStand));
-    return color;
+    direction.addScaledVector(mirrorNormal, -2 * direction.dot(mirrorNormal));
+    const mirroredU = Math.atan2(direction.z, direction.x) / (2 * Math.PI) + 0.5;
+    const mirroredV = Math.asin(THREE.MathUtils.clamp(direction.y, -1, 1)) / Math.PI + 0.5;
+    return color.setScalar((sample(u, v) + sample(mirroredU, mirroredV)) * 0.5);
   }, existing);
   texture.mapping = THREE.EquirectangularReflectionMapping;
   return texture;
 }
 
-export function createGreenStudio(marks = DYNAMIC_HDR_MARK_DEFAULTS) {
+export function createGreenStudio(marks, rotation) {
   const backdrop = makeBackdrop();
-  let lighting = makeLighting(undefined, marks);
+  const lighting = makeLighting(undefined, marks, rotation);
   const material = new THREE.ShaderMaterial({
     // The projected shadow planes are fractions of a millimeter above
     // this opaque floor. Bias only its depth to keep them visible at grazing angles.
@@ -317,8 +340,8 @@ export function createGreenStudio(marks = DYNAMIC_HDR_MARK_DEFAULTS) {
     backdrop, floor,
     get lighting() { return lighting; },
     get paintHex() { return "#" + lastPaintKey.toString(16).padStart(6, "0"); },
-    setLightingMarks(nextMarks) {
-      makeLighting(lighting, nextMarks);
+    setLightingMarks(nextMarks, nextRotation) {
+      makeLighting(lighting, nextMarks, nextRotation);
     },
     setPaint(paint, brightWhite = false) {
       const key = paint == null ? forestPaint.getHex() : new THREE.Color(paint).getHex();

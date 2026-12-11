@@ -134,7 +134,7 @@ canvas {
 .scene-tools {
   --glass-tint: rgba(32, 39, 46, 0.05);
   position: absolute;
-  left: 14px;
+  right: 14px;
   bottom: 14px;
   z-index: 5;
   width: 400px;
@@ -540,7 +540,7 @@ h2 {
   padding: 8px 5px;
   text-align: left;
 }
-.option-card svg {
+.option-card svg:not(.paint-lettering) {
   width: 100%;
   height: 64px;
   fill: none;
@@ -558,6 +558,48 @@ h2 {
   object-fit: contain;
   border-radius: 4px;
   background: #f5f6f5;
+}
+.seat-option-preview {
+  display: grid;
+  place-items: center;
+  position: relative;
+  overflow: hidden;
+  aspect-ratio: 2 / 1;
+  border-radius: 4px;
+  background: #262626;
+}
+.seat-option-preview img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.seat-card:disabled {
+  opacity: 1;
+  cursor: default;
+}
+.seat-card:disabled img {
+  filter: blur(6px) brightness(.7);
+  transform: scale(1.12);
+}
+.seat-coming-soon {
+  position: absolute;
+  width: 125%;
+  display: grid;
+  place-items: center;
+  padding: 7px 0;
+  background: rgb(255 255 255 / 62%);
+  border-block: 1px solid rgb(255 255 255 / 42%);
+  -webkit-backdrop-filter: blur(8px) saturate(125%);
+  backdrop-filter: blur(8px) saturate(125%);
+  color: #202020;
+  transform: rotate(-15deg);
+}
+.seat-coming-soon .paint-lettering {
+  display: block;
+  width: 53%;
+  max-width: 205px;
+  height: auto;
 }
 .option-card strong {
   display: block;
@@ -743,7 +785,7 @@ dialog::backdrop {
     grid-row: span 2;
     height: 55px;
   }
-  .option-card svg {
+  .option-card svg:not(.paint-lettering) {
     grid-row: span 2;
     height: 50px;
   }
@@ -851,35 +893,60 @@ dialog::backdrop {
   box-shadow: inset 0 0 0 1px var(--option-selected);
 }
 .paint-section {
+  --paint-copy-gap: 8px;
   position: relative;
+}
+.paint-summary-color {
+  position: relative;
+  color: var(--theme-text, #25302b);
+}
+.paint-summary-color #paint-label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.paint-summary-color .paint-lettering {
+  display: block;
+  height: 9px;
+  width: auto;
+  max-width: 100%;
 }
 .paint-layout {
   display: grid;
   grid-template-areas: "group" "swatches" "help";
   gap: 12px;
 }
-.paint-layout .group-label { grid-area: group; margin: 16px 0 0; }
-.paint-layout #paint-help { grid-area: help; margin: 0; font-size: 10px; }
+.paint-layout .group-label { grid-area: group; margin: var(--paint-copy-gap) 0 0; }
+.paint-caption {
+  grid-area: help;
+  display: grid;
+  gap: var(--paint-copy-gap);
+}
+.paint-layout #paint-help { margin: 0; font-size: 10px; }
 
 @container (min-width: 400px) {
   .paint-section[open] { padding: 14px; }
   .paint-section[open] > summary {
     position: absolute;
     inset: 18px auto auto 14px;
-    width: calc(23% - 14px);
-    flex-wrap: wrap;
+    width: max(110px, calc(23% - 14px));
+    line-height: 18px;
+    white-space: nowrap;
     justify-content: flex-start;
     gap: 4px 8px;
   }
-  .paint-section[open] > summary span { margin-left: 0; }
   .paint-layout {
-    grid-template-columns: minmax(0, 3fr) minmax(0, 10fr);
+    grid-template-columns: minmax(120px, 3fr) minmax(0, 10fr);
     grid-template-rows: 1fr auto;
     grid-template-areas: "group swatches" "help swatches";
     column-gap: 12px;
     align-items: start;
   }
-  .paint-layout .group-label { margin-top: 58px; }
+  .paint-layout .group-label { margin-top: calc(22px + var(--paint-copy-gap)); }
   .paint-layout #paint-swatches {
     --swatch-height: clamp(150px, 35cqw, 290px);
   }
@@ -907,7 +974,7 @@ dialog::backdrop {
   font-size: 10px;
   text-align: left;
   border: 0;
-  border-radius: var(--swatch-corner) 0 0 var(--swatch-corner);
+  border-radius: var(--swatch-corner);
   overflow: hidden;
   background:
     linear-gradient(
@@ -922,20 +989,28 @@ dialog::backdrop {
 }
 @supports (clip-path: shape(from 0 0, line to 100% 0, close)) {
   #paint-swatches .swatch {
-    /* Trim the side curve at 2% and 98%. Each corner's control point
-       lies on the side's tangent so the two curves meet without a kink. */
+    /* Complementary side curves keep the seams the same width from top to bottom. */
     --swatch-join: calc(var(--swatch-bend) * 0.9216);
     --swatch-tangent: calc(var(--swatch-bend) * 0.9984);
+    --swatch-right-bend: var(--swatch-bend);
+    --swatch-right-join: calc(100% - var(--swatch-right-bend) * 0.0784);
+    --swatch-right-tangent: calc(100% - var(--swatch-right-bend) * 0.0016);
+    --swatch-right-control: calc(100% - var(--swatch-right-bend) * 1.9216);
     clip-path: shape(
       from calc(var(--swatch-bend) + var(--swatch-corner)) 0,
-      line to 100% 0,
-      curve to 100% 100% with calc(100% - var(--swatch-bend) * 2) 50%,
+      line to calc(100% - var(--swatch-corner)) 0,
+      curve to var(--swatch-right-join) 2% with var(--swatch-right-tangent) 0,
+      curve to var(--swatch-right-join) 98% with var(--swatch-right-control) 50%,
+      curve to calc(100% - var(--swatch-corner)) 100% with var(--swatch-right-tangent) 100%,
       line to calc(var(--swatch-bend) + var(--swatch-corner)) 100%,
       curve to var(--swatch-join) 98% with var(--swatch-tangent) 100%,
       curve to var(--swatch-join) 2% with calc(-1 * var(--swatch-join)) 50%,
       curve to calc(var(--swatch-bend) + var(--swatch-corner)) 0 with var(--swatch-tangent) 0,
       close
     );
+  }
+  #paint-swatches .swatch:last-child {
+    --swatch-right-bend: 0px;
   }
   #paint-swatches .swatch + .swatch {
     margin-inline-start: calc(-1 * var(--swatch-bend));
@@ -944,30 +1019,29 @@ dialog::backdrop {
 #paint-swatches .swatch[aria-pressed="true"] {
   flex-grow: 5;
 }
+@supports (width: round(nearest, 10%, 1px)) and (clip-path: shape(from 0 0, line to 100% 0, close)) {
+  #paint-swatches {
+    --swatch-gap: 3px;
+    --swatch-bend: round(nearest, clamp(9px, 3cqw, 16px), 1px);
+    /* Six colors, with the selected color occupying five of the ten units. */
+    --swatch-unit: round(nearest, calc((100% + (var(--swatch-bend) - var(--swatch-gap)) * 5) / 10), 1px);
+    gap: var(--swatch-gap);
+  }
+  #paint-swatches .swatch {
+    flex: 0 0 var(--swatch-unit);
+    transition-property: flex-basis, flex-grow, filter;
+    transition-duration: 350ms, 350ms, 200ms;
+  }
+  #paint-swatches .swatch[aria-pressed="true"] {
+    flex: 1 1 calc(var(--swatch-unit) * 5);
+  }
+}
 #paint-swatches .swatch[aria-pressed="false"]:not(:disabled):hover {
   filter: brightness(1.08);
 }
 #paint-swatches .swatch:focus-visible {
   outline: 3px solid #447968;
   outline-offset: -5px;
-}
-.paint-section[open] .paint-summary-label {
-  display: none;
-}
-#paint-swatches .paint-lettering {
-  display: none;
-  position: absolute;
-  bottom: 0.5px;
-  left: calc(50% + var(--swatch-bend) / 2);
-  transform: translateX(-50%);
-  width: auto;
-  height: 9px;
-  max-width: calc(100% - var(--swatch-bend) - 8px);
-  pointer-events: none;
-  color: var(--theme-panel, #fff);
-}
-#paint-swatches .swatch[aria-pressed="true"] .paint-lettering {
-  display: block;
 }
 #paint-swatches .swatch:is([data-value="Original"], [data-value="Chalk"])[aria-pressed="true"] {
   background:
@@ -985,9 +1059,6 @@ html[data-theme="dark"] #paint-swatches .swatch[aria-pressed="true"] {
   #paint-swatches {
     --swatch-height: 132px;
   }
-  #paint-swatches .paint-lettering {
-    bottom: -1px;
-  }
 }
 @media (orientation: landscape) and (max-width: 950px) and (pointer: coarse) {
   .paint-section[open] { padding: 14px; }
@@ -1001,12 +1072,11 @@ html[data-theme="dark"] #paint-swatches .swatch[aria-pressed="true"] {
     grid-template-areas: "group" "swatches" "help";
     gap: 8px;
   }
-  .paint-section .group-label { margin-top: 10px; }
+  .paint-section .group-label { margin-top: var(--paint-copy-gap); }
   .paint-section #paint-swatches {
     --swatch-height: clamp(144px, 32cqw, 210px);
   }
   .paint-section #paint-help { white-space: nowrap; }
-  #paint-swatches .paint-lettering { bottom: 0; }
 }
 @media (prefers-reduced-motion: reduce) {
   .scene-tools button,
@@ -1040,7 +1110,7 @@ header.porsche-site-header { position: relative; }
 #toggle-viewer-overlays[aria-pressed="true"] .eye-icon-open,
 #toggle-viewer-overlays[aria-pressed="false"] .eye-icon-closed { display: none; }
 
-#toggle-viewer-overlays {
+:is(#toggle-viewer-overlays, #viewer-render-image) {
   position: absolute;
   top: 8px;
   right: 8px;
@@ -1056,11 +1126,11 @@ header.porsche-site-header { position: relative; }
   color: #181c1e;
   touch-action: manipulation;
 }
-#toggle-viewer-overlays::before,
-#toggle-viewer-overlays svg {
+:is(#toggle-viewer-overlays, #viewer-render-image)::before,
+:is(#toggle-viewer-overlays, #viewer-render-image) svg {
   grid-area: 1 / 1;
 }
-#toggle-viewer-overlays::before {
+:is(#toggle-viewer-overlays, #viewer-render-image)::before {
   content: "";
   width: 28px;
   height: 28px;
@@ -1072,13 +1142,18 @@ header.porsche-site-header { position: relative; }
   backdrop-filter: blur(8px) saturate(125%);
   pointer-events: none;
 }
-#toggle-viewer-overlays svg {
+:is(#toggle-viewer-overlays, #viewer-render-image) svg {
   position: relative;
   width: 16px;
   height: 16px;
 }
-#toggle-viewer-overlays:is(:hover, :focus-visible)::before {
+:is(#toggle-viewer-overlays, #viewer-render-image):is(:hover, :focus-visible)::before {
   background-color: #ffffff90;
+}
+#viewer-render-image {
+  right: 60px;
+  z-index: 100;
+  cursor: pointer;
 }
 #viewer.viewer-overlays-hidden > :is(.scene-tools, #status, .reset, .porsche-door-hotspots) {
   display: none !important;
@@ -1148,7 +1223,7 @@ html[data-theme="dark"] .dev-content select {
   background: var(--theme-control); color: var(--theme-text); border-color: var(--theme-border);
 }
 html[data-theme="dark"] #dev-panel :is(.scene-advanced, #dof-controls) { border-color: var(--theme-border); }
-html[data-theme="dark"] .option-card svg { background: #292d31; stroke: #c5ced0; }
+html[data-theme="dark"] .option-card svg:not(.paint-lettering) { background: #292d31; stroke: #c5ced0; }
 html[data-theme="dark"] .option-card[aria-pressed="true"] {
   border-color: var(--option-selected); box-shadow: inset 0 0 0 1px var(--option-selected);
 }

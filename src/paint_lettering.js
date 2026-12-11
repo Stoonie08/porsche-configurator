@@ -12,6 +12,7 @@ const glyphs = {
   J: 'M27 0H35V13Q35 20 27 20H8Q0 20 0 13V11H8V12Q8 14 11 14H24Q27 14 27 12Z',
   K: 'M0 0H8V7H14L26 0H38L22 10L38 20H25L14 13H8V20H0Z',
   L: 'M0 0H8V14H35V20H0Z',
+  M: 'M0 20V0H9L23 12L37 0H46V20H38V8L25 20H21L8 8V20Z',
   N: 'M0 0H10L30 13V0H38V20H28L8 7V20H0Z',
   O: 'M9 0H29Q38 0 38 7V13Q38 20 29 20H9Q0 20 0 13V7Q0 0 9 0ZM11 6Q8 6 8 8V12Q8 14 11 14H27Q30 14 30 12V8Q30 6 27 6Z',
   R: 'M0 0H29Q37 0 37 6V8Q37 12 32 13L39 20H28L21 13H8V20H0ZM8 5V8H26Q29 8 29 6.5T26 5Z',
@@ -20,10 +21,8 @@ const glyphs = {
   U: 'M0 0H8V12Q8 14 11 14H27Q30 14 30 12V0H38V13Q38 20 29 20H9Q0 20 0 13Z',
   W: 'M0 0H9L15 12L22 0H30L37 12L43 0H52L42 20H33L26 8L19 20H10Z',
 };
-const widths = { A:39,B:38,C:36,D:38,E:36,F:36,G:37,H:37,I:8,J:35,K:38,L:35,N:38,O:38,R:39,S:38,T:38,U:38,W:52 };
+const widths = { A:39,B:38,C:36,D:38,E:36,F:36,G:37,H:37,I:8,J:35,K:38,L:35,M:46,N:38,O:38,R:39,S:38,T:38,U:38,W:52 };
 // Use the same canvas for every label so narrow swatches scale them equally.
-const labelWidth = 461; // Original White is the longest label.
-
 export function paintLettering(name) {
   let x = 0;
   let paths = '';
@@ -33,6 +32,6 @@ export function paintLettering(name) {
     paths += `<path transform="translate(${x} 0)" d="${glyphs[letter]}"/>`;
     x += widths[letter] + 3;
   }
-  const offset = (labelWidth - (x - 3)) / 2;
-  return `<svg class="paint-lettering" aria-hidden="true" viewBox="0 0 ${labelWidth} 20" preserveAspectRatio="xMidYMax meet" fill="currentColor" fill-rule="evenodd"><g transform="translate(${offset} 0)">${paths}</g></svg>`;
+  const labelWidth = Math.max(1, x - 3);
+  return `<svg class="paint-lettering" aria-hidden="true" viewBox="0 0 ${labelWidth} 20" preserveAspectRatio="xMinYMid meet" fill="currentColor" fill-rule="evenodd">${paths}</svg>`;
 }

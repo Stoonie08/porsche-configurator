@@ -53,8 +53,6 @@ export function createStillExportController({
 }) {
   let exportingStill = false;
   let disposed = false;
-  let renderButtonFrame = null;
-  let renderButtonTimeout = null;
   const downloadRevokeTimers = new Map();
   const stillButton = document.createElement("button");
   stillButton.type = "button";
@@ -62,72 +60,15 @@ export function createStillExportController({
   stillButton.setAttribute("aria-label", "High quality render");
   stillButton.title = "Render current view as high-quality PNG";
   stillButton.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h3l2-2h6l2 2h3a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V8a1 1 0 0 1 1-1Z"/><circle cx="12" cy="13" r="3.5"/></svg>`;
-  const visibilityButton = document.querySelector("#toggle-viewer-overlays");
   viewer.appendChild(stillButton);
 
-  function syncRenderButtonStyle() {
-    if (!visibilityButton) return;
-    const eye = visibilityButton.getBoundingClientRect();
-    const container = viewer.getBoundingClientRect();
-    if (!eye.width || !eye.height) return;
-    const style = getComputedStyle(visibilityButton);
-    Object.assign(stillButton.style, {
-      position: "absolute",
-      top: `${eye.top - container.top}px`,
-      left: `${eye.left - container.left - eye.width - 8}px`,
-      right: "auto",
-      bottom: "auto",
-      width: `${eye.width}px`,
-      height: `${eye.height}px`,
-      padding: "0",
-      margin: "0",
-      border: style.border,
-      borderRadius: style.borderRadius,
-      background: style.backgroundColor,
-      color: style.color,
-      boxShadow: style.boxShadow,
-      opacity: style.opacity,
-      display: "flex",
-      alignItems: "center",
-      justifyContent: "center",
-      visibility: "visible",
-      pointerEvents: "auto",
-      cursor: "pointer",
-      zIndex: "100",
-      boxSizing: "border-box",
-    });
-    const eyeSvg = visibilityButton.querySelector("svg");
-    const cameraSvg = stillButton.querySelector("svg");
-    if (eyeSvg && cameraSvg) {
-      const icon = eyeSvg.getBoundingClientRect();
-      cameraSvg.style.width = `${icon.width || 18}px`;
-      cameraSvg.style.height = `${icon.height || 18}px`;
-    }
-  }
-
-  const onRenderButtonMouseEnter = () => { stillButton.style.filter = "brightness(1.15)"; };
-  const onRenderButtonMouseLeave = () => { stillButton.style.filter = ""; };
   const onRenderButtonClick = () => {
     const isOpening = stillPanel.style.display === "none";
     stillPanel.style.display = isOpening ? "block" : "none";
     if (isOpening) positionStillPanel();
   };
 
-  stillButton.addEventListener("mouseenter", onRenderButtonMouseEnter);
-  stillButton.addEventListener("mouseleave", onRenderButtonMouseLeave);
   stillButton.addEventListener("click", onRenderButtonClick);
-  renderButtonFrame = requestAnimationFrame(syncRenderButtonStyle);
-  renderButtonTimeout = setTimeout(syncRenderButtonStyle, 250);
-  window.addEventListener("resize", syncRenderButtonStyle);
-  const renderButtonResizeObserver = typeof ResizeObserver === "undefined"
-    ? null
-    : new ResizeObserver(syncRenderButtonStyle);
-  renderButtonResizeObserver?.observe(viewer);
-  const themeObserver = new MutationObserver(syncRenderButtonStyle);
-  themeObserver.observe(document.documentElement, {
-    attributes: true,
-    attributeFilter: ["class", "data-theme"],
-  });
 
   const stillPanel = document.createElement("div");
   Object.assign(stillPanel.style, {
@@ -379,22 +320,15 @@ export function createStillExportController({
 
   function dispose() {
     disposed = true;
-    if (renderButtonFrame !== null) cancelAnimationFrame(renderButtonFrame);
-    if (renderButtonTimeout !== null) clearTimeout(renderButtonTimeout);
     for (const [timer, url] of downloadRevokeTimers) {
       clearTimeout(timer);
       URL.revokeObjectURL(url);
     }
     downloadRevokeTimers.clear();
-    renderButtonResizeObserver?.disconnect();
     panelResizeObserver?.disconnect();
-    themeObserver.disconnect();
     statusObserver.disconnect();
-    window.removeEventListener("resize", syncRenderButtonStyle);
     window.removeEventListener("scroll", onScroll);
     window.removeEventListener("resize", onPanelResize);
-    stillButton.removeEventListener("mouseenter", onRenderButtonMouseEnter);
-    stillButton.removeEventListener("mouseleave", onRenderButtonMouseLeave);
     stillButton.removeEventListener("click", onRenderButtonClick);
     stillExport.removeEventListener("click", onExportClick);
     stillButton.remove();
