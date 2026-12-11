@@ -1,7 +1,8 @@
-import { createLocalReflections } from "./local_reflections.js";
+import { createTireParallax } from "./tire_parallax.js";
+import { createLocalReflections, isChromeDetail } from "./local_reflections.js";
 let localReflections = null;
 import {
-  createGreenStudio, DYNAMIC_HDR_MARK_DEFAULTS, GREEN_STUDIO, STUDIO_REVISION,
+  createGreenStudio, DYNAMIC_HDR_MARK_DEFAULTS, DYNAMIC_HDR_SOFTBOX_KEYS, GREEN_STUDIO, HDR_TILT_DEFAULTS, STUDIO_REVISION,
 } from "./green_studio.js";
 import { createTimeVariants } from "./time_variants.js";
 import * as THREE from "three";
@@ -153,7 +154,7 @@ function makeSymmetricHdri(source, rotation) {
 
 function refreshLightStudioPanoramas() {
   if (!panorama) return;
-  const nextSymmetric = makeSymmetricHdri(panorama, scene.environmentRotation);
+  const nextSymmetric = makeSymmetricHdri(panorama, lightHdrRotation);
   const nextDark = makeSoftDarkHdri(nextSymmetric ?? panorama);
   const previousSymmetric = symmetricPanorama;
   const previousDark = darkBlurredPanorama;
@@ -167,19 +168,30 @@ function refreshLightStudioPanoramas() {
 let greenStudio = null;
 let groundMesh = null;
 let backgroundMode = GREEN_STUDIO;
-const dynamicHdrMarksStorageKey = "porsche-configurator-dynamic-hdr-marks-v1";
+const dynamicHdrMarksStorageKey = "porsche-configurator-dynamic-hdr-reference-v2";
 const dynamicHdrMarkBounds = {
   u: { min: 0, max: 1 },
   v: { min: 0, max: 1 },
-  width: { min: 0.001, max: 0.15 },
-  height: { min: 0.01, max: 0.45 },
+  width: { min: 0.001, max: 1 },
+  height: { min: 0.001, max: 1 },
+  value: { min: 0, max: 6 },
   strength: { min: 0, max: 1 },
   blur: { min: 0, max: 1 },
 };
+function getDynamicHdrMarkBounds(name, field) {
+  if (DYNAMIC_HDR_SOFTBOX_KEYS.includes(name)) {
+    if (field === "width" || field === "height") return { min: 0.01, max: 2 };
+    if (field === "strength") return { min: 0, max: 2 };
+  }
+  return dynamicHdrMarkBounds[field];
+}
 function copyDefaultDynamicHdrMarks() {
-  return Object.fromEntries(Object.entries(DYNAMIC_HDR_MARK_DEFAULTS).map(
-    ([name, mark]) => [name, { ...mark }],
-  ));
+  return {
+    ...Object.fromEntries(Object.entries(DYNAMIC_HDR_MARK_DEFAULTS).map(
+      ([name, mark]) => [name, { ...mark }],
+    )),
+    overallBlur: 0,
+  };
 }
 function readDynamicHdrMarks() {
   let saved;
@@ -196,6 +208,7 @@ function readDynamicHdrMarks() {
       throw new TypeError("Saved Dynamic HDR marks must be an object.");
     }
     const marks = copyDefaultDynamicHdrMarks();
+    if (Number.isFinite(parsed.overallBlur)) marks.overallBlur = THREE.MathUtils.clamp(parsed.overallBlur, 0, 1);
     let invalidValue = false;
     for (const [name] of Object.entries(DYNAMIC_HDR_MARK_DEFAULTS)) {
       const savedMark = parsed[name];
@@ -204,7 +217,8 @@ function readDynamicHdrMarks() {
         invalidValue = true;
         continue;
       }
-      for (const [field, { min, max }] of Object.entries(dynamicHdrMarkBounds)) {
+      for (const field of Object.keys(dynamicHdrMarkBounds)) {
+        const { min, max } = getDynamicHdrMarkBounds(name, field);
         if (!(field in savedMark)) continue;
         const value = savedMark[field];
         if (typeof value !== "number" || !Number.isFinite(value) || value < min || value > max) {
@@ -260,7 +274,7 @@ function isolateRimMaterials(root) {
     const materials = Array.isArray(object.material) ? object.material : [object.material];
     let changed = false;
     const replacements = materials.map((material) => {
-      if (!material || !material.isMeshStandardMaterial) return material;
+      if (!material?.isMeshStandardMaterial || isChromeDetail(object, material)) return material;
       const part = `${object.name} ${material.name}`;
       const normalizedPart = part.replace(/([a-z0-9])([A-Z])/g, "$1_$2");
       if (!rimPartPattern.test(normalizedPart) || rimExcludePattern.test(part)) return material;
@@ -313,8 +327,9 @@ function isolateReflectiveDetails(root) {
     const replacements = materials.map(material => {
       if (!material?.isMeshStandardMaterial) return material;
       const partName = `${object.name} ${material.name}`;
-      if ((!reflectiveDetailNames.test(partName) && !crestMaterialName.test(material.name))
-        || reflectiveDetailExclude.test(partName)) return material;
+      const matchesDetail = reflectiveDetailNames.test(partName) || crestMaterialName.test(material.name);
+      if (!isChromeDetail(object, material)
+        && (!matchesDetail || reflectiveDetailExclude.test(partName))) return material;
       if (material.userData?.neutralDetailReflection) {
         neutralDetailMaterials.add(material);
         return material;
@@ -418,6 +433,39 @@ function createWheelVariantController(root) {
     },
   };
 }
+const cabinSurfaceName = /^(?:[LR]_door(?:Int(?:Plastic)?|LeatherSeam|BoseCover|Buttons|CarbonFiber)|seatLeather|leatherSeatInt|seatBelts|upholstery(?:Alcantara)?|leatherInt|leatherStitches(?:SteeringWheel)?|steeringWheel(?:Leather|PlasticDark)|dashIntCarbonFiber|centerConsole(?:Knobs|Mesh)|plasticMiscInt|intRug|intBuckle)_geo$/i;
+const cabinFillAmount = { value: 0.85 };
+
+function brightenCabinSurfaces(root) {
+  root.traverse(object => {
+    if (!object.isMesh || !cabinSurfaceName.test(object.name)) return;
+    const original = Array.isArray(object.material) ? object.material : [object.material];
+    const adjusted = original.map(material => {
+      if (!material?.isMeshStandardMaterial || material.userData.cabinFill || isChromeDetail(object, material)) return material;
+      const isolated = material.clone();
+      isolated.userData.cabinFill = true;
+      isolated.onBeforeCompile = (shader, renderer) => {
+        material.onBeforeCompile.call(isolated, shader, renderer);
+        shader.uniforms.cabinFillAmount = cabinFillAmount;
+        shader.fragmentShader = "uniform float cabinFillAmount;\n" + shader.fragmentShader.replace(
+          "#include <lights_fragment_end>",
+          `#include <lights_fragment_end>
+          vec3 cabinNormal = transformNormalByInverseViewMatrix(normal, viewMatrix);
+          vec3 cabinLightDirection = normalize(vec3(0.0, 0.85, 0.52));
+          float cabinLight = 0.20 + 0.48 * max(dot(cabinNormal, cabinLightDirection), 0.0);
+          reflectedLight.indirectDiffuse *= 1.0 + 0.65 * cabinFillAmount;
+          reflectedLight.indirectDiffuse += diffuseColor.rgb * (1.0 - metalnessFactor) * cabinLight * cabinFillAmount;`,
+        );
+      };
+      isolated.customProgramCacheKey = () => `${material.customProgramCacheKey()}|cabin-fill`;
+      return isolated;
+    });
+    if (adjusted.some((material, index) => material !== original[index])) {
+      object.material = Array.isArray(object.material) ? adjusted : adjusted[0];
+    }
+  });
+}
+
 function refreshTimePaintMaterials() {
   if (!timeVariantRoot) return;
   paintMaterials.length = 0;
@@ -436,6 +484,8 @@ function refreshTimePaintMaterials() {
   });
   isolateRimMaterials(timeVariantRoot);
   isolateReflectiveDetails(timeVariantRoot);
+  tireParallax.apply(timeVariantRoot);
+  brightenCabinSurfaces(timeVariantRoot);
   applyModelWireframe();
   syncStudioPaint();
 }
@@ -480,6 +530,8 @@ let paintMaterials = [];
 let overview = null;
 let transition = null;
 let presets = {};
+// Footprint width, footprint height, opacity, and fraction used for edge fade.
+const tireContactSettings = new THREE.Vector4(1, 1, 0.97, 0.57);
 let contactShadowPlane = null;
 let baseShadowPlane = null;
 let framingBounds = null;
@@ -713,10 +765,20 @@ function applyView(view) {
 const scene = new THREE.Scene();
 scene.background = new THREE.Color("#d7dddf");
 scene.environmentIntensity = 0.5;
-scene.environmentRotation.x = 0;
-scene.environmentRotation.y = THREE.MathUtils.degToRad(180);
-scene.backgroundRotation.x = 0;
-scene.backgroundRotation.y = scene.environmentRotation.y;
+const lightHdrRotation = new THREE.Euler(0, Math.PI, 0);
+const dynamicHdrRotation = new THREE.Euler(
+  THREE.MathUtils.degToRad(HDR_TILT_DEFAULTS.x),
+  Math.PI,
+  THREE.MathUtils.degToRad(HDR_TILT_DEFAULTS.z),
+);
+function activeHdrRotation() {
+  return backgroundMode === GREEN_STUDIO ? dynamicHdrRotation : lightHdrRotation;
+}
+function applyHdrRotation() {
+  scene.environmentRotation.copy(activeHdrRotation());
+  scene.backgroundRotation.copy(activeHdrRotation());
+}
+applyHdrRotation();
 
 // Camera
 const camera = new THREE.PerspectiveCamera(
@@ -1040,38 +1102,52 @@ for (const [axis, title] of [["x", "HDR tilt X"], ["z", "HDR tilt Z"]]) {
   slider.min = "-180";
   slider.max = "180";
   slider.step = "1";
-  slider.value = "0";
+  slider.value = String(HDR_TILT_DEFAULTS[axis]);
   slider.id = `hdr-tilt-${axis}`;
   slider.style.width = "100%";
   label.htmlFor = slider.id;
   const updateCaption = () => { caption.textContent = `${title}: ${slider.value}°`; };
   updateCaption();
   slider.addEventListener("input", () => {
-    scene.environmentRotation[axis] = THREE.MathUtils.degToRad(Number(slider.value));
-    scene.backgroundRotation[axis] = scene.environmentRotation[axis];
+    activeHdrRotation()[axis] = THREE.MathUtils.degToRad(Number(slider.value));
+    applyHdrRotation();
     updateCaption();
   });
   // Rebuild symmetric HDR reflections once on release, not throughout dragging.
-  slider.addEventListener("change", () => {
-    refreshLightStudioPanoramas();
-    localReflections?.refresh();
-  });
+  slider.addEventListener("change", refreshActiveHdrLighting);
   label.append(caption, slider);
   hdriControls.insertBefore(label, document.querySelector("#dev-fine-adjustments"));
-  hdrTiltControls.push({ slider, updateCaption });
+  hdrTiltControls.push({ axis, slider, updateCaption });
 }
 const resetHdrTilt = document.createElement("button");
 resetHdrTilt.type = "button";
 resetHdrTilt.textContent = "Reset HDR tilt";
-resetHdrTilt.addEventListener("click", () => {
-  scene.environmentRotation.x = scene.environmentRotation.z = 0;
-  scene.backgroundRotation.x = scene.backgroundRotation.z = 0;
-  for (const { slider, updateCaption } of hdrTiltControls) {
-    slider.value = "0";
+function refreshActiveHdrLighting() {
+  if (backgroundMode === GREEN_STUDIO) {
+    queueDynamicHdrMarkUpdate();
+    queueDynamicHdrProbeRefresh();
+  } else {
+    refreshLightStudioPanoramas();
+  }
+}
+function syncHdrRotationControls() {
+  const rotation = activeHdrRotation();
+  for (const { axis, slider, updateCaption } of hdrTiltControls) {
+    slider.value = String(Math.round(THREE.MathUtils.radToDeg(rotation[axis])));
     updateCaption();
   }
-  refreshLightStudioPanoramas();
-  localReflections?.refresh();
+  const yaw = Math.round(THREE.MathUtils.radToDeg(rotation.y));
+  document.querySelector("#rotation").value = String(yaw);
+  document.querySelector("#rotation-value").textContent = `${yaw}°`;
+}
+resetHdrTilt.addEventListener("click", () => {
+  const defaults = backgroundMode === GREEN_STUDIO ? HDR_TILT_DEFAULTS : { x: 0, z: 0 };
+  const rotation = activeHdrRotation();
+  rotation.x = THREE.MathUtils.degToRad(defaults.x);
+  rotation.z = THREE.MathUtils.degToRad(defaults.z);
+  applyHdrRotation();
+  syncHdrRotationControls();
+  refreshActiveHdrLighting();
 });
 hdriControls.insertBefore(resetHdrTilt, document.querySelector("#dev-fine-adjustments"));
 
@@ -1092,7 +1168,7 @@ const dynamicHdrMarkEditor = document.createElement("details");
 dynamicHdrMarkEditor.className = "scene-advanced";
 dynamicHdrMarkEditor.id = "dynamic-hdr-mark-editor";
 const dynamicHdrMarkSummary = document.createElement("summary");
-dynamicHdrMarkSummary.textContent = "Dynamic HDR mark edits";
+dynamicHdrMarkSummary.textContent = "Dynamic HDR editor";
 dynamicHdrMarkEditor.append(dynamicHdrMarkSummary);
 const dynamicHdrMarkGrid = document.createElement("div");
 dynamicHdrMarkGrid.className = "scene-sliders";
@@ -1103,9 +1179,19 @@ const dynamicHdrMarkSelect = document.createElement("select");
 dynamicHdrMarkSelect.id = "dynamic-hdr-mark-feature";
 dynamicHdrMarkSelect.style.width = "100%";
 const dynamicHdrMarkNames = {
-  broadShadow: "Broad shadow",
-  centerStand: "Center stand",
-  sideStand: "Outer stand pair",
+  topBand: "White · Top band",
+  bottomBand: "White · Bottom band",
+  leftPanel: "Gray · Left panel",
+  rightPanel: "Gray · Right panel",
+  whiteInset: "White · Left inset",
+  leftEdge: "Black · Left edge",
+  leftPanelEnd: "Black · Left panel end",
+  firstStand: "Black · Stand 1",
+  secondStand: "Black · Stand 2",
+  thirdStand: "Black · Stand 3",
+  fourthStand: "Black · Stand 4",
+  rightUpper: "Black · Right upper mark",
+  rightLower: "Black · Right lower mark",
 };
 for (const [key, name] of Object.entries(dynamicHdrMarkNames)) {
   const option = document.createElement("option");
@@ -1117,11 +1203,13 @@ dynamicHdrMarkSelectLabel.append(dynamicHdrMarkSelect);
 dynamicHdrMarkGrid.append(dynamicHdrMarkSelectLabel);
 const dynamicHdrMarkControls = new Map();
 const dynamicHdrMarkFields = [
+  { key: "overallBlur", label: "Overall blur", min: 0, max: 1, step: 0.01, overall: true },
   { key: "u", label: "Panorama U", min: 0, max: 1, step: 0.001 },
   { key: "v", label: "Panorama V", min: 0, max: 1, step: 0.001 },
   { key: "width", label: "Width", min: 0.001, max: 0.15, step: 0.001 },
   { key: "height", label: "Height", min: 0.01, max: 0.45, step: 0.005 },
-  { key: "strength", label: "Darkness", min: 0, max: 1, step: 0.01 },
+  { key: "value", label: "Value", min: 0, max: 6, step: 0.005 },
+  { key: "strength", label: "Strength", min: 0, max: 1, step: 0.01 },
   { key: "blur", label: "Blur", min: 0, max: 1, step: 0.01 },
 ];
 let dynamicHdrMarkUpdateFrame = 0;
@@ -1133,13 +1221,22 @@ dynamicHdrMarkStatus.setAttribute("role", "status");
 dynamicHdrMarkStatus.setAttribute("aria-live", "polite");
 dynamicHdrMarkStatus.textContent = "Edits save in this browser.";
 function formatDynamicHdrMarkValue(key, value) {
-  return key === "strength" || key === "blur"
+  return key === "strength" || key === "blur" || key === "overallBlur"
     ? `${Math.round(value * 100)}%`
     : value.toFixed(3);
 }
 function syncDynamicHdrMarkControls() {
-  const mark = dynamicHdrMarks[dynamicHdrMarkSelect.value];
-  for (const { key, slider, output } of dynamicHdrMarkControls.values()) {
+  const name = dynamicHdrMarkSelect.value;
+  const mark = dynamicHdrMarks[name];
+  for (const { key, overall, slider, output } of dynamicHdrMarkControls.values()) {
+    if (overall) {
+      slider.value = String(dynamicHdrMarks[key]);
+      output.textContent = formatDynamicHdrMarkValue(key, dynamicHdrMarks[key]);
+      continue;
+    }
+    const { min, max } = getDynamicHdrMarkBounds(name, key);
+    slider.min = String(min);
+    slider.max = String(max);
     slider.value = String(mark[key]);
     output.textContent = formatDynamicHdrMarkValue(key, mark[key]);
   }
@@ -1165,7 +1262,7 @@ function queueDynamicHdrMarkUpdate() {
   if (dynamicHdrMarkUpdateFrame) return;
   dynamicHdrMarkUpdateFrame = requestAnimationFrame(() => {
     dynamicHdrMarkUpdateFrame = 0;
-    greenStudio?.setLightingMarks(dynamicHdrMarks);
+    greenStudio?.setLightingMarks(dynamicHdrMarks, dynamicHdrRotation);
     if (reflectionMapTexture && scene.environment === greenStudio?.lighting) {
       reflectionMapTexture.needsUpdate = true;
     }
@@ -1193,14 +1290,15 @@ for (const field of dynamicHdrMarkFields) {
   label.htmlFor = slider.id;
   label.append(caption, output, slider);
   dynamicHdrMarkGrid.append(label);
-  dynamicHdrMarkControls.set(field.key, { key: field.key, slider, output });
+  dynamicHdrMarkControls.set(field.key, { ...field, slider, output });
   slider.addEventListener("input", () => {
     const value = Number(slider.value);
     if (!Number.isFinite(value)) {
       console.warn(`Ignored invalid Dynamic HDR ${field.label} value.`);
       return;
     }
-    dynamicHdrMarks[dynamicHdrMarkSelect.value][field.key] = value;
+    if (field.overall) dynamicHdrMarks[field.key] = value;
+    else dynamicHdrMarks[dynamicHdrMarkSelect.value][field.key] = value;
     output.textContent = formatDynamicHdrMarkValue(field.key, value);
     dynamicHdrMarkStatus.textContent = "Unsaved edits…";
     queueDynamicHdrMarkUpdate();
@@ -1242,6 +1340,73 @@ resetAllDynamicHdrMarks.addEventListener("click", () => {
 dynamicHdrMarkGrid.append(resetDynamicHdrMark, resetAllDynamicHdrMarks);
 dynamicHdrMarkEditor.append(dynamicHdrMarkGrid);
 hdriControls.insertBefore(dynamicHdrMarkEditor, document.querySelector("#dev-fine-adjustments"));
+
+const tireContactEditor = document.createElement("details");
+tireContactEditor.id = "tire-contact-editor";
+tireContactEditor.className = "scene-advanced";
+const tireContactSummary = document.createElement("summary");
+tireContactSummary.textContent = "Wheel contact shadows";
+const tireContactSliders = document.createElement("div");
+tireContactSliders.className = "scene-sliders";
+for (const [axis, name, min, max] of [
+  ["x", "Width", 0.25, 2.5],
+  ["y", "Height", 0.25, 2.5],
+  ["z", "Darkness", 0, 1],
+  ["w", "Falloff", 0.01, 1],
+]) {
+  const label = document.createElement("label");
+  label.textContent = name;
+  const readout = document.createElement("output");
+  const slider = document.createElement("input");
+  slider.type = "range";
+  slider.id = `tire-contact-${name.toLowerCase()}`;
+  slider.min = String(min);
+  slider.max = String(max);
+  slider.step = "0.01";
+  slider.value = String(tireContactSettings[axis]);
+  label.htmlFor = slider.id;
+  if (axis === "y") slider.title = "Shadow footprint length along the ground";
+  readout.textContent = `${Math.round(tireContactSettings[axis] * 100)}%`;
+  slider.addEventListener("input", () => {
+    tireContactSettings[axis] = Number(slider.value);
+    readout.textContent = `${Math.round(tireContactSettings[axis] * 100)}%`;
+  });
+  label.append(readout, slider);
+  tireContactSliders.append(label);
+}
+tireContactEditor.append(tireContactSummary, tireContactSliders);
+hdriControls.insertBefore(tireContactEditor, document.querySelector("#dev-fine-adjustments"));
+const tireParallaxLabel = document.createElement("label");
+const tireParallaxToggle = document.createElement("input");
+tireParallaxToggle.type = "checkbox";
+tireParallaxToggle.id = "tire-parallax-enabled";
+tireParallaxToggle.checked = true;
+tireParallaxLabel.append(tireParallaxToggle, " Tire parallax in Tire view");
+hdriControls.insertBefore(tireParallaxLabel, document.querySelector("#dev-fine-adjustments"));
+
+const cabinFillLabel = document.createElement("label");
+cabinFillLabel.textContent = "Cabin fill";
+const cabinFillOutput = document.createElement("output");
+const cabinFillSlider = document.createElement("input");
+cabinFillSlider.id = "cabin-fill";
+cabinFillSlider.type = "range";
+cabinFillSlider.min = "0";
+cabinFillSlider.max = "1.5";
+cabinFillSlider.step = "0.01";
+cabinFillSlider.value = String(cabinFillAmount.value);
+cabinFillOutput.textContent = `${Math.round(cabinFillAmount.value * 100)}%`;
+cabinFillLabel.htmlFor = cabinFillSlider.id;
+cabinFillSlider.addEventListener("input", () => {
+  cabinFillAmount.value = Number(cabinFillSlider.value);
+  cabinFillOutput.textContent = `${Math.round(cabinFillAmount.value * 100)}%`;
+});
+cabinFillLabel.append(cabinFillOutput, cabinFillSlider);
+hdriControls.insertBefore(cabinFillLabel, document.querySelector("#dev-fine-adjustments"));
+const tireParallax = createTireParallax(
+  `${import.meta.env.BASE_URL}images/wheels/tire-height.png`,
+  () => tireParallaxToggle.checked ? 0.012 : 0,
+);
+
 
 async function selectHdri(filename, allowFallback = false) {
   if (!hdriFiles.includes(filename)) return;
@@ -1401,6 +1566,8 @@ function createWheelFill(bounds) {
 }
 
 function applyStudioPreset() {
+  applyHdrRotation();
+  syncHdrRotationControls();
   // Light studio uses a symmetric HDR; Dynamic keeps its local reflection probe.
   const green = backgroundMode === GREEN_STUDIO;
   localReflections?.setEnabled(green);
@@ -1431,7 +1598,7 @@ function applyStudioPreset() {
   renderer.shadowMap.needsUpdate = true;
   if (green) {
     if (!greenStudio) {
-      greenStudio = createGreenStudio(dynamicHdrMarks);
+      greenStudio = createGreenStudio(dynamicHdrMarks, dynamicHdrRotation);
       scene.add(greenStudio.floor);
     }
     syncStudioPaint();
@@ -1956,10 +2123,9 @@ ui.connect({
     }
 
     if (key === "rotation") {
-      scene.environmentRotation.y = THREE.MathUtils.degToRad(value);
-      scene.backgroundRotation.y = scene.environmentRotation.y;
-      refreshLightStudioPanoramas();
-      localReflections?.refresh();
+      activeHdrRotation().y = THREE.MathUtils.degToRad(value);
+      applyHdrRotation();
+      refreshActiveHdrLighting();
     }
   },
 });
@@ -1984,6 +2150,8 @@ loader.load(
     wheelVariantController = createWheelVariantController(timeVariantRoot);
     isolateRimMaterials(timeVariantRoot);
     isolateReflectiveDetails(timeVariantRoot);
+    tireParallax.apply(timeVariantRoot);
+    brightenCabinSurfaces(timeVariantRoot);
     applyModelWireframe();
     timeVariants = gltf.userData.timeVariantsController;
     tireCrestFocusMesh = timeVariantRoot.getObjectByName("FL_porschCrest_geo");
@@ -2435,6 +2603,26 @@ loader.load(
       }
     }
 
+    // Anchor each tight shadow to the tread vertices nearest the floor.
+    const tireContacts = ["FL", "FR", "BL", "BR"].map(corner => {
+      const tire = model.getObjectByName(`${corner}_tire_geo`);
+      const positions = tire?.geometry?.attributes.position;
+      if (!positions) return new THREE.Vector4(100, 100, 1, 1);
+
+      const vertex = new THREE.Vector3();
+      const tread = new THREE.Box2();
+      const point = new THREE.Vector2();
+      for (let i = 0; i < positions.count; i++) {
+        vertex.fromBufferAttribute(positions, i).applyMatrix4(tire.matrixWorld);
+        if (vertex.y <= groundY + 0.018) tread.expandByPoint(point.set(vertex.x, vertex.z));
+      }
+      if (tread.isEmpty()) return new THREE.Vector4(100, 100, 1, 1);
+
+      const center = tread.getCenter(new THREE.Vector2());
+      const radius = tread.getSize(new THREE.Vector2()).multiplyScalar(0.8).addScalar(0.018);
+      return new THREE.Vector4(center.x, center.y, radius.x, radius.y);
+    });
+
     // Display the blurred contact shadow.
     const contactShadow = new THREE.Mesh(
       new THREE.PlaneGeometry(shadowSize, shadowSize),
@@ -2447,6 +2635,8 @@ loader.load(
             value: contactTarget.texture,
           },
           bodyTexture: { value: bodyTarget.texture },
+          tireContacts: { value: tireContacts },
+          tireContactSettings: { value: tireContactSettings },
           opacity: {
             value: contactSettings.opacity,
           },
@@ -2468,6 +2658,8 @@ loader.load(
         fragmentShader: `
           uniform sampler2D shadowTexture;
           uniform sampler2D bodyTexture;
+          uniform vec4 tireContacts[4];
+          uniform vec4 tireContactSettings;
           uniform float opacity;
 
           varying vec2 shadowUV;
@@ -2483,24 +2675,20 @@ loader.load(
             // Do not turn faint, high-up projections into opaque extensions.
             float shadow = min(strength * local.r, local.a + 0.04 * local.r);
 
-            float radius =
-              length((shadowUV - 0.5) * 6.0);
+            vec2 groundPosition = (shadowUV - 0.5) * vec2(6.0, -6.0);
+            float tireShadow = 0.0;
+            for (int i = 0; i < 4; i++) {
+              vec4 contact = tireContacts[i];
+              vec2 radius = contact.zw * tireContactSettings.xy;
+              float distanceFromTread = length((groundPosition - contact.xy) / radius);
+              float fade = 1.0 - smoothstep(1.0 - tireContactSettings.w, 1.0, distanceFromTread);
+              tireShadow = max(tireShadow, tireContactSettings.z * fade);
+            }
 
-            float groundFade =
-              1.0 - smoothstep(
-                2.34375,
-                5.859375,
-                radius
-              );
-
-            gl_FragColor = vec4(
-              0.0,
-              0.0,
-              0.0,
-              shadow *
-              opacity *
-              groundFade
-            );
+            float groundFade = 1.0 - smoothstep(2.34375, 5.859375, length(groundPosition));
+            float broadShadow = shadow * opacity * groundFade;
+            float combinedShadow = broadShadow + tireShadow * (1.0 - broadShadow);
+            gl_FragColor = vec4(0.0, 0.0, 0.0, combinedShadow);
           }
         `,
 
@@ -2735,6 +2923,7 @@ renderer.setAnimationLoop(() => {
   // Keep lighting, transparent blending and output conversion consistent
   // in every view. Only the blur pass changes when DOF is toggled.
   updateDistanceDof(frameTime);
+  tireParallax.update(activeView === "Tire");
   localReflections?.update(frameTime);
   composer.render();
   if (reflectionOrbEnabled && reflectionOrbScene && reflectionOrbCamera) {
@@ -2744,9 +2933,9 @@ renderer.setAnimationLoop(() => {
     const previewGap = 8;
     const previewWidth = Math.min(160, Math.max(112, Math.round(orbSize * 1.2)));
     const previewHeight = Math.round(previewWidth / 2);
-    const x = viewportSize.x - orbSize - margin;
+    const previewX = margin;
+    const x = previewX + previewWidth + previewGap;
     const y = margin;
-    const previewX = x - previewGap - previewWidth;
     const previewY = margin + Math.round((orbSize - previewHeight) / 2);
     const previousAutoClear = renderer.autoClear;
     renderer.setRenderTarget(null);
@@ -2813,6 +3002,10 @@ if (import.meta.hot) import.meta.hot.dispose(() => {
   reflectionMapScene?.children[0]?.geometry.dispose();
   reflectionMapScene?.children[0]?.material.dispose();
   dynamicHdrMarkEditor.remove();
+  tireContactEditor.remove();
+  tireParallax.dispose();
+  tireParallaxLabel.remove();
+  cabinFillLabel.remove();
   stillExportController.dispose();
   delete window.exportHighQualityStill;
 });

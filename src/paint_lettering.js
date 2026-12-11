@@ -22,8 +22,6 @@ const glyphs = {
 };
 const widths = { A:39,B:38,C:36,D:38,E:36,F:36,G:37,H:37,I:8,J:35,K:38,L:35,N:38,O:38,R:39,S:38,T:38,U:38,W:52 };
 // Use the same canvas for every label so narrow swatches scale them equally.
-const labelWidth = 461; // Original White is the longest label.
-
 export function paintLettering(name) {
   let x = 0;
   let paths = '';
@@ -33,6 +31,6 @@ export function paintLettering(name) {
     paths += `<path transform="translate(${x} 0)" d="${glyphs[letter]}"/>`;
     x += widths[letter] + 3;
   }
-  const offset = (labelWidth - (x - 3)) / 2;
-  return `<svg class="paint-lettering" aria-hidden="true" viewBox="0 0 ${labelWidth} 20" preserveAspectRatio="xMidYMax meet" fill="currentColor" fill-rule="evenodd"><g transform="translate(${offset} 0)">${paths}</g></svg>`;
+  const labelWidth = Math.max(1, x - 3);
+  return `<svg class="paint-lettering" aria-hidden="true" viewBox="0 0 ${labelWidth} 20" preserveAspectRatio="xMinYMid meet" fill="currentColor" fill-rule="evenodd">${paths}</svg>`;
 }

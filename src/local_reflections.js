@@ -1,11 +1,16 @@
 import * as THREE from 'three';
 
+export function isChromeDetail(object, material) {
+  const name = `${object.name} ${material.name}`.replace(/([a-z0-9])([A-Z])/g, '$1 $2');
+  return /(?:^|[^a-z0-9])chrome(?:$|[^a-z0-9])/i.test(name);
+}
+
 export function createLocalReflections(renderer, scene, model, bounds, options = {}) {
   const materials = new Map();
   model.traverse(object => {
     if (!object.isMesh) return;
     for (const material of (Array.isArray(object.material) ? object.material : [object.material])) {
-      if (!material?.isMeshStandardMaterial) continue;
+      if (!material?.isMeshStandardMaterial || isChromeDetail(object, material)) continue;
       const name = `${object.name} ${material.name}`;
       // The single off-center probe biases brake-rotor reflections toward one side.
       if (!/chrom|rotor|discs|wheel|rim/i.test(name)
