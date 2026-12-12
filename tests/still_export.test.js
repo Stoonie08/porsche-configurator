@@ -113,3 +113,22 @@ test("rejects dimensions that exceed the safe pixel budget", () => {
     /too large for safe browser capture/,
   );
 });
+
+test("mobile capture supersamples within its texture and pixel limits", () => {
+  const options = { viewerWidth: 390, viewerHeight: 844, maxTextureSize: 8192, mobile: true };
+  const dimensions = calculateStillRenderDimensions({ ...options, longEdge: 1920 });
+  assert.equal(dimensions.outputHeight, 1920);
+  assert(dimensions.factor > 1 && dimensions.factor < 2);
+  assert.equal(calculateStillRenderDimensions({ ...options, longEdge: 1280 }).factor, 2);
+  const textureLimited = calculateStillRenderDimensions({ ...options, maxTextureSize: 2048, longEdge: 1920 });
+  assert.equal(textureLimited.renderHeight, 2048);
+  const twoK = calculateStillRenderDimensions({ ...options, longEdge: 2560 });
+  assert.equal(twoK.outputHeight, 2560);
+  assert(twoK.factor > 1 && twoK.factor < 2);
+  assert(twoK.renderWidth * twoK.renderHeight <= 4_500_000);
+  assert.throws(() => calculateStillRenderDimensions({ ...options, longEdge: 3840 }), /up to 1440p/);
+  assert.throws(
+    () => calculateStillRenderDimensions({ ...options, viewerWidth: 844, longEdge: 2560 }),
+    /too large for safe browser capture/,
+  );
+});

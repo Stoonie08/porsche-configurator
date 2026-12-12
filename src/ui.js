@@ -90,15 +90,18 @@ export function createUI() {
 
             </div>
             <div class="scene-toolbar">
-              <button id="scene-toggle" type="button" aria-expanded="false" aria-controls="scene-settings">
-                <svg class="scene-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 15 6-6 6 6"/></svg>
-                Adjust scene
+              <button id="scene-toggle" type="button" aria-label="Adjust scene" title="Adjust scene" aria-expanded="false" aria-controls="scene-settings">
+                <svg class="scene-chevron" viewBox="4 4 16 16" aria-hidden="true"><path d="m6 15 6-6 6 6"/></svg>
+                <span class="scene-button-label">Adjust scene</span>
               </button>
-              <button id="auto-rotate" type="button" aria-pressed="false" disabled title="Rotate the car view">
-                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5M19 12a7 7 0 0 0-12-5M5 12a7 7 0 0 0 12 5"/></svg>
-                360° View
+              <button id="auto-rotate" type="button" aria-label="360° View" aria-pressed="false" disabled title="Rotate the car view">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M2.5 7.5a11.5 11.5 0 0 1 19 0m-4 0h4v-4M21.5 16.5a11.5 11.5 0 0 1-19 0m4 0h-4v4"/>
+                  <text x="12" y="15" text-anchor="middle" font-size="9" font-weight="700" fill="currentColor" stroke="none">360</text>
+                </svg>
+                <span class="scene-button-label">360° View</span>
               </button>
-              <button id="reset-view" type="button" disabled title="Reset camera to Overview">Reset view ↺</button>
+              <button id="reset-view" type="button" aria-label="Reset view" disabled title="Reset camera to Overview"><span class="scene-button-label">Reset view </span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 1 2.64 6.36M3 5v7h7"/></svg></button>
               <button id="viewer-fullscreen" type="button" class="fullscreen-button" aria-label="Enter fullscreen" title="Fullscreen">
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3H3v6M15 3h6v6M3 15v6h6M21 15v6h-6"/></svg>
               </button>
@@ -107,7 +110,7 @@ export function createUI() {
           </div>
         </div>
 
-        <div style="display:flex;justify-content:flex-end;padding:10px 4px 4px">
+        <div class="viewer-admin-actions" style="display:flex;justify-content:flex-end;padding:10px 4px 4px">
           ${import.meta.env.DEV ? `<button type="button" id="paint-admin-toggle" style="border:1px solid rgba(150,155,160,.3);border-radius:14px;background:rgba(240,242,244,.72);backdrop-filter:blur(14px);padding:9px 14px;font:600 12px system-ui;cursor:pointer;color:#273035">Edit paint colors</button>` : ""}
         </div>
 
@@ -653,6 +656,7 @@ export function createUI() {
     const button = document.createElement("button");
     button.type = "button";
     button.className = "option-card wheel-card";
+    button.setAttribute("aria-label", name);
     button.dataset.selection = "wheels";
     button.dataset.value = name;
     const image = document.createElement("img");
@@ -681,6 +685,7 @@ export function createUI() {
     const button = document.createElement("button");
     button.type = "button";
     button.className = "option-card seat-card";
+    button.setAttribute("aria-label", available ? name : `${name}, coming soon`);
     button.dataset.selection = "seats";
     button.dataset.value = name;
     button.disabled = !available;
@@ -744,7 +749,7 @@ export function createUI() {
     button.className = "view-scroll-button";
     button.setAttribute("aria-label", label);
     button.setAttribute("aria-controls", "views");
-    button.innerHTML = `<svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="${symbol === "‹" ? "M15 5l-7 7 7 7" : "M9 5l7 7-7 7"}" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+    button.innerHTML = `<svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="${symbol === "‹" ? "M15.5 5l-7 7 7 7" : "M8.5 5l7 7-7 7"}" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
     return button;
   };
   const previousViews = makeScrollButton("Scroll to previous camera views", "‹");
@@ -831,11 +836,12 @@ export function createUI() {
     const max = viewStrip.scrollWidth - viewStrip.clientWidth;
     if ((delta > 0 && viewStrip.scrollLeft < max - 1) || (delta < 0 && viewStrip.scrollLeft > 1)) {
       event.preventDefault();
-      viewStrip.scrollLeft += delta;
+      if (viewNavigation.closest(".fullscreen-views-open")) scrollViews(Math.sign(delta));
+      else viewStrip.scrollLeft += delta;
     }
   }, { passive: false });
   viewStrip.addEventListener("keydown", (event) => {
-    if (event.target !== viewStrip) return;
+    if (event.target !== viewStrip && !viewNavigation.closest(".fullscreen-views-open")) return;
     if (event.key === "ArrowRight" || event.key === "ArrowLeft") {
       event.preventDefault();
       scrollViews(event.key === "ArrowRight" ? 1 : -1);
@@ -909,11 +915,38 @@ export function createUI() {
   // Environment controls
   const scenePanel = document.querySelector("#scene-settings");
   const sceneToggle = document.querySelector("#scene-toggle");
-  function toggleScene(open) {
-    scenePanel.hidden = !open;
-    sceneToggle.setAttribute("aria-expanded", String(open));
+  let sceneAnimation;
+  const desktopSceneMotion = matchMedia(
+    "(hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference)",
+  );
+  const sceneViewer = scenePanel.closest("#viewer");
+  const collapsedSceneFrame = { width: "0px", paddingRight: "0px", marginRight: "0px", overflow: "hidden" };
+  function sceneFrame() {
+    if (scenePanel.hidden) return collapsedSceneFrame;
+    const { paddingRight, marginRight } = getComputedStyle(scenePanel);
+    return { width: `${scenePanel.getBoundingClientRect().width}px`, paddingRight, marginRight, overflow: "hidden" };
   }
-  sceneToggle.onclick = () => toggleScene(scenePanel.hidden);
+  function toggleScene(open) {
+    const start = sceneFrame();
+    sceneAnimation?.cancel();
+    sceneToggle.setAttribute("aria-expanded", String(open));
+    scenePanel.inert = !open;
+    syncFullscreenViews(open && isViewerFullscreen());
+    if (!desktopSceneMotion.matches || sceneViewer.clientWidth < 640) {
+      scenePanel.hidden = !open;
+      return;
+    }
+    scenePanel.hidden = false;
+    sceneAnimation = scenePanel.animate([start, open ? sceneFrame() : collapsedSceneFrame], {
+      duration: 240,
+      easing: "cubic-bezier(0.4, 0, 0.2, 1)",
+    });
+    sceneAnimation.onfinish = () => {
+      scenePanel.hidden = !open;
+      sceneAnimation = undefined;
+    };
+  }
+  sceneToggle.onclick = () => toggleScene(sceneToggle.getAttribute("aria-expanded") !== "true");
   document
     .querySelector(".scene-tools")
     .addEventListener("keydown", (event) => {
@@ -961,27 +994,104 @@ export function createUI() {
   };
   const fullscreenButton = document.querySelector("#viewer-fullscreen");
   const viewerElement = document.querySelector("#viewer");
-  if (!viewerElement.requestFullscreen) fullscreenButton.hidden = true;
-  fullscreenButton.onclick = async () => {
-    const feedback = document.querySelector("#scene-feedback");
-    feedback.hidden = true;
-    try {
-      if (document.fullscreenElement === viewerElement)
-        await document.exitFullscreen();
-      else await viewerElement.requestFullscreen();
-    } catch {
-      feedback.textContent =
-        "Fullscreen is unavailable in this browser window.";
-      feedback.hidden = false;
+  const expandedViewerClass = "viewer-expanded";
+  const sceneTools = sceneToggle.closest(".scene-tools");
+  function syncFullscreenPanelSize() {
+    viewerElement.style.setProperty("--fullscreen-toolbar-height", `${sceneTools.offsetHeight}px`);
+    viewerElement.style.setProperty("--fullscreen-toggle-height", `${sceneToggle.offsetHeight}px`);
+  }
+  new ResizeObserver(syncFullscreenPanelSize).observe(sceneTools);
+  const viewsHome = document.createComment("Camera views");
+  viewNavigation.before(viewsHome);
+  function syncFullscreenViews(expanded) {
+    if (viewerElement.classList.contains("fullscreen-views-open") === expanded) return;
+    if (expanded) viewerElement.append(viewNavigation);
+    else viewsHome.after(viewNavigation);
+    viewerElement.classList.toggle("fullscreen-views-open", expanded);
+    if (expanded) {
+      syncFullscreenPanelSize();
+      const selected = viewStrip.querySelector('.view-button[aria-pressed="true"]');
+      selected?.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
     }
+    syncScrollButtons();
+  }
+  const optionSections = [...document.querySelectorAll(".options > .option-section")];
+  const optionSectionsEnd = document.querySelector(".options > .build-summary");
+  const fullscreenOptions = document.createElement("details");
+  fullscreenOptions.className = "fullscreen-options";
+  fullscreenOptions.hidden = true;
+  fullscreenOptions.innerHTML = '<summary>Options &amp; colors</summary><div class="fullscreen-options-content"></div>';
+  const fullscreenOptionsContent = fullscreenOptions.querySelector(".fullscreen-options-content");
+  viewerElement.append(fullscreenOptions);
+
+  function syncFullscreenOptions(expanded) {
+    if (fullscreenOptions.hidden === !expanded) return;
+    fullscreenOptions.hidden = !expanded;
+    if (expanded) {
+      fullscreenOptionsContent.append(...optionSections);
+    } else {
+      fullscreenOptions.open = false;
+      optionSectionsEnd.before(...optionSections);
+    }
+  }
+
+  function isViewerFullscreen() {
+    return document.fullscreenElement === viewerElement || viewerElement.classList.contains(expandedViewerClass);
+  }
+  function syncFullscreenButton() {
+    const expanded = isViewerFullscreen();
+    syncFullscreenOptions(expanded);
+    syncFullscreenViews(expanded && sceneToggle.getAttribute("aria-expanded") === "true");
+    const label = expanded ? "Exit fullscreen" : "Enter fullscreen";
+    fullscreenButton.setAttribute("aria-label", label);
+    fullscreenButton.title = label;
+    fullscreenButton.querySelector("path").setAttribute("d", expanded
+      ? "M3 9h6V3M21 9h-6V3M3 15h6v6M21 15h-6v6"
+      : "M9 3H3v6M15 3h6v6M3 15v6h6M21 15v6h-6");
+  }
+  function setExpandedViewer(expanded) {
+    viewerElement.classList.toggle(expandedViewerClass, expanded);
+    document.documentElement.classList.toggle(expandedViewerClass, expanded);
+    syncFullscreenButton();
+  }
+  const portraitTouch = matchMedia("(pointer: coarse) and (orientation: portrait)");
+  const fullscreenFeedback = document.querySelector("#scene-feedback");
+  portraitTouch.addEventListener("change", async ({ matches }) => {
+    fullscreenFeedback.hidden = true;
+    if (!matches || !isViewerFullscreen()) return;
+    if (viewerElement.classList.contains(expandedViewerClass)) setExpandedViewer(false);
+    else await document.exitFullscreen();
+  });
+  fullscreenButton.onclick = async () => {
+    fullscreenFeedback.hidden = true;
+    if (portraitTouch.matches && !isViewerFullscreen()) {
+      fullscreenFeedback.textContent = "Rotate your phone to landscape to enter fullscreen.";
+      fullscreenFeedback.hidden = false;
+      return;
+    }
+    if (viewerElement.classList.contains(expandedViewerClass)) {
+      setExpandedViewer(false);
+      return;
+    }
+    if (document.fullscreenElement === viewerElement) {
+      await document.exitFullscreen();
+      return;
+    }
+    if (document.fullscreenEnabled && viewerElement.requestFullscreen) {
+      try {
+        await viewerElement.requestFullscreen();
+        return;
+      } catch {
+        // Some mobile browsers and embeds restrict native fullscreen.
+      }
+    }
+    setExpandedViewer(true);
   };
-  document.addEventListener("fullscreenchange", () => {
-    const fullscreen = document.fullscreenElement === viewerElement;
-    fullscreenButton.setAttribute(
-      "aria-label",
-      fullscreen ? "Exit fullscreen" : "Enter fullscreen",
-    );
-    fullscreenButton.title = fullscreen ? "Exit fullscreen" : "Fullscreen";
+  document.addEventListener("fullscreenchange", syncFullscreenButton);
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && viewerElement.classList.contains(expandedViewerClass)) {
+      setExpandedViewer(false);
+    }
   });
 
   ["brightness", "rotation", "exposure"].forEach((id) => {
