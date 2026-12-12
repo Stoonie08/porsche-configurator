@@ -297,6 +297,7 @@ export function createGreenStudio(marks, rotation) {
   const backdrop = makeBackdrop();
   const lighting = makeLighting(undefined, marks, rotation);
   const material = new THREE.ShaderMaterial({
+    side: THREE.DoubleSide,
     // The projected shadow planes are fractions of a millimeter above
     // this opaque floor. Bias only its depth to keep them visible at grazing angles.
     polygonOffset: true,

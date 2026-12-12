@@ -803,7 +803,6 @@ const renderer = new THREE.WebGLRenderer({
 });
 
 renderer.setSize(viewer.clientWidth, viewer.clientHeight);
-// Match display pixel density, capped at 2x.
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.25;
@@ -1732,6 +1731,7 @@ const navigationFeel = {
   rotateMax: 0.40,
   zoomStart: 0.05,
   zoomMax: 0.18,
+  pinchZoomSpeed: 0.8,
   rampDuration: 550, // Milliseconds of continuous movement to reach full speed.
   pauseReset: 200, // Restart gently after a pause.
 };
@@ -1739,6 +1739,7 @@ installNavigationRamp(controls, renderer.domElement, navigationFeel);
 
 function installNavigationRamp(orbit, element, settings) {
   const pointers = new Set();
+  const touchPointers = new Set();
   const drag = { start: null, last: null };
   const wheel = { start: null, last: null, direction: 0 };
   const reset = (state) => { state.start = null; state.last = null; };
@@ -1753,13 +1754,16 @@ function installNavigationRamp(orbit, element, settings) {
   function setDragSpeed(amount) {
     orbit.rotateSpeed = (settings.rotateStart + (settings.rotateMax - settings.rotateStart) * amount)
       * (navigationInterior ? interiorRotationSettings.speedMultiplier : 1);
-    orbit.zoomSpeed = (settings.zoomStart + (settings.zoomMax - settings.zoomStart) * amount)
-      * (navigationInterior ? interiorZoomSpeedMultiplier : 1);
+    const zoomSpeed = touchPointers.size >= 2
+      ? settings.pinchZoomSpeed
+      : settings.zoomStart + (settings.zoomMax - settings.zoomStart) * amount;
+    orbit.zoomSpeed = zoomSpeed * (navigationInterior ? interiorZoomSpeedMultiplier : 1);
   }
   setDragSpeed(0);
   // Capture listeners run before OrbitControls consumes each input event.
   element.addEventListener("pointerdown", (event) => {
     pointers.add(event.pointerId);
+    if (event.pointerType === "touch") touchPointers.add(event.pointerId);
     reset(drag);
     setDragSpeed(0);
   }, { capture: true });
@@ -1769,6 +1773,7 @@ function installNavigationRamp(orbit, element, settings) {
   }, { capture: true });
   function endPointer(event) {
     pointers.delete(event.pointerId);
+    touchPointers.delete(event.pointerId);
     reset(drag);
     setDragSpeed(0);
   }
@@ -1776,6 +1781,7 @@ function installNavigationRamp(orbit, element, settings) {
   window.addEventListener("pointercancel", endPointer, { capture: true });
   window.addEventListener("blur", () => {
     pointers.clear();
+    touchPointers.clear();
     reset(drag);
     reset(wheel);
     setDragSpeed(0);
@@ -1795,7 +1801,7 @@ function installNavigationRamp(orbit, element, settings) {
 // Elastic lower orbit limit. Angles are measured down from the top.
 const elasticOrbitSettings = {
   startAngle: 90,
-  stopAngle: 100,
+  stopAngle: 125,
   resistance: 2.5, // Higher = harder to drag beyond 90 degrees.
   returnDuration: 200, // Milliseconds to return on release.
 };
@@ -1921,6 +1927,7 @@ function installElasticOrbit(orbit, orbitCamera, settings) {
   const originalUpdate = orbit.update.bind(orbit);
   let dragging = false;
   let returning = null;
+  let lockedAngle = null;
 
   function readAngle() {
     offset.copy(orbitCamera.position).sub(orbit.target);
@@ -1948,7 +1955,7 @@ function installElasticOrbit(orbit, orbitCamera, settings) {
     dragging = false;
     const angle = readAngle();
     returning =
-      angle > start
+      lockedAngle === null && angle > start
         ? { angle: Math.min(angle, stop), time: performance.now() }
         : null;
     orbit.maxPolarAngle = start;
@@ -1972,11 +1979,13 @@ function installElasticOrbit(orbit, orbitCamera, settings) {
       return changed;
     }
     const before = readAngle();
-    orbit.maxPolarAngle = dragging ? stop : start;
+    orbit.maxPolarAngle = lockedAngle ?? (dragging ? stop : start);
     const changed = originalUpdate(...args);
     const after = readAngle();
 
-    if (dragging && after > start && after > before) {
+    if (lockedAngle !== null) {
+      setAngle(lockedAngle);
+    } else if (dragging && after > start && after > before) {
       const base = Math.max(start, Math.min(before, stop));
       const drag = after - base;
       const remaining = stop - base;
@@ -1996,10 +2005,29 @@ function installElasticOrbit(orbit, orbitCamera, settings) {
     return changed;
   };
 
+  function onAngleLockKey(event) {
+    if (event.defaultPrevented || event.repeat || event.key.toLowerCase() !== "l"
+      || event.metaKey || event.ctrlKey || event.altKey
+      || event.target?.closest?.("input, textarea, select, [contenteditable]")
+      || navigationInterior || transition || !orbit.enabled) return;
+    const angle = readAngle();
+    if (lockedAngle === null) {
+      if (angle <= start) return;
+      lockedAngle = angle;
+      returning = null;
+    } else {
+      lockedAngle = null;
+      returning = dragging ? null : { angle, time: performance.now() };
+    }
+  }
+
+  window.addEventListener("keydown", onAngleLockKey);
   return {
+    dispose() { window.removeEventListener("keydown", onAngleLockKey); },
     cancel() {
       dragging = false;
       returning = null;
+      lockedAngle = null;
       orbit.maxPolarAngle = start;
     },
   };
@@ -2349,6 +2377,10 @@ loader.load(
     ground.rotation.x = -Math.PI / 2;
     ground.position.y = groundY;
     ground.receiveShadow = true;
+    // Preserve the fade from above with a separate opaque underside.
+    const undersideMaterial = new THREE.MeshBasicMaterial({ side: THREE.BackSide });
+    undersideMaterial.color = groundMaterial.color;
+    ground.add(new THREE.Mesh(new THREE.PlaneGeometry(240, 240), undersideMaterial));
     scene.add(ground);
     applyStudioPreset();
 
@@ -3009,7 +3041,7 @@ renderer.setAnimationLoop(() => {
   }
 
   // OrbitControls constraints apply to interaction, not the exterior travel path.
-  if (!transition) controls.update();
+  if (!transition) controls.update(Math.min(frameDelta, 0.1));
   doorControls?.update(frameDelta);
 
   // Keep lighting, transparent blending and output conversion consistent
@@ -3100,6 +3132,7 @@ if (import.meta.hot) import.meta.hot.dispose(() => {
   cabinFillLabel.remove();
   emissiveControls.remove();
   bloomThresholdLabel.remove();
+  elasticOrbit.dispose();
   directionalLightLabel.remove();
   stillExportController.dispose();
   delete window.exportHighQualityStill;

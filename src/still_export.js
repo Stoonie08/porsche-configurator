@@ -1,6 +1,8 @@
 import * as THREE from "three";
 
 const SAFE_PIXEL_LIMIT = 36_000_000;
+const MOBILE_LONG_EDGE_LIMIT = 2560;
+const MOBILE_PIXEL_LIMIT = 4_500_000;
 
 export function calculateStillRenderDimensions({
   viewerWidth,
@@ -8,6 +10,7 @@ export function calculateStillRenderDimensions({
   longEdge,
   maxTextureSize,
   maxPixels = SAFE_PIXEL_LIMIT,
+  mobile = false,
 }) {
   if (![viewerWidth, viewerHeight, longEdge, maxTextureSize, maxPixels].every(Number.isFinite)
     || viewerWidth <= 0
@@ -18,17 +21,25 @@ export function calculateStillRenderDimensions({
     throw new Error("Capture dimensions and limits must be positive finite numbers.");
   }
 
+  if (mobile && longEdge > MOBILE_LONG_EDGE_LIMIT) {
+    throw new Error("Mobile capture supports up to 1440p.");
+  }
+
   const aspect = viewerWidth / viewerHeight;
   const outputWidth = Math.round(aspect >= 1 ? longEdge : longEdge * aspect);
   const outputHeight = Math.round(aspect >= 1 ? longEdge / aspect : longEdge);
-  const factor = longEdge >= 7680 ? 1 : 2;
-  const renderWidth = outputWidth * factor;
-  const renderHeight = outputHeight * factor;
+  const pixelLimit = mobile ? Math.min(maxPixels, MOBILE_PIXEL_LIMIT) : maxPixels;
+  const factor = mobile
+    ? Math.max(1, Math.min(2, Math.sqrt(pixelLimit / (outputWidth * outputHeight)),
+      maxTextureSize / Math.max(outputWidth, outputHeight)))
+    : longEdge >= 7680 ? 1 : 2;
+  const renderWidth = Math.floor(outputWidth * factor);
+  const renderHeight = Math.floor(outputHeight * factor);
 
   if (Math.max(renderWidth, renderHeight) > maxTextureSize) {
     throw new Error(`GPU texture limit is ${maxTextureSize}px. Choose a lower resolution.`);
   }
-  if (renderWidth * renderHeight > maxPixels) {
+  if (renderWidth * renderHeight > pixelLimit) {
     throw new Error("Requested render is too large for safe browser capture. Choose a lower resolution.");
   }
 
@@ -51,6 +62,7 @@ export function createStillExportController({
   getActiveView,
   getPaintLabel,
 }) {
+  const mobile = matchMedia("(pointer: coarse) and (max-width: 950px)").matches;
   let exportingStill = false;
   let disposed = false;
   const downloadRevokeTimers = new Map();
@@ -91,11 +103,11 @@ export function createStillExportController({
     <div style="font-weight:650;font-size:16px;margin-bottom:10px">Capture</div>
     <label for="still-resolution" style="display:block;font-size:13px;font-weight:600;margin-bottom:6px">Output resolution</label>
     <select id="still-resolution" aria-label="Output resolution" style="display:block;width:100%;box-sizing:border-box;padding:10px 12px;border:1px solid rgba(90,100,110,.18);border-radius:12px;background:rgba(255,255,255,.77);color:#202528;font:14px system-ui,sans-serif;margin-bottom:10px">
-      <option value="1920">1080p</option>
-      <option value="3840" selected>4K</option>
-      <option value="7680">8K</option>
+      ${mobile ? '<option value="1280">720p</option>' : ""}
+      <option value="1920" ${mobile ? "selected" : ""}>1080p</option>
+      ${mobile ? '<option value="2560">1440p</option>' : '<option value="3840" selected>4K</option><option value="7680">8K</option>'}
     </select>
-    <label style="display:flex;align-items:center;gap:8px;margin:0 0 10px;font-size:12px;cursor:pointer"><input id="still-masked" type="checkbox" checked style="accent-color:#202528">Also save transparent PNG (car only)</label>
+    <label style="display:flex;align-items:center;gap:8px;margin:0 0 10px;font-size:12px;cursor:pointer"><input id="still-masked" type="checkbox" ${mobile ? "" : "checked"} style="accent-color:#202528">Also save transparent PNG (car only)</label>
     <button id="still-export" style="display:block;width:100%;padding:10px;border:1px solid rgba(255,255,255,.25);border-radius:12px;background:#202528;color:#fff;font:600 14px system-ui;cursor:pointer">Capture</button>
     <div id="still-status" role="status" style="display:none;margin-top:8px;line-height:1.35;color:#4e565c;font-size:11px;overflow-wrap:anywhere" aria-live="polite"></div>
   `;
@@ -151,6 +163,7 @@ export function createStillExportController({
       viewerHeight: Math.max(1, viewer.clientHeight),
       longEdge,
       maxTextureSize: renderer.capabilities.maxTextureSize,
+      mobile,
     });
     const {
       outputWidth,
@@ -287,13 +300,13 @@ export function createStillExportController({
       }
       stillStatus.textContent = `Saved ${outputWidth} × ${outputHeight} ${masked ? "standard and transparent PNGs" : "PNG"}.`;
     } finally {
-      renderer.setPixelRatio(previousPixelRatio);
       renderer.setSize(previousSize.x, previousSize.y, false);
-      composer.setPixelRatio(previousComposerRatio);
+      renderer.setPixelRatio(previousPixelRatio);
+      composer.setSize(previousSize.x, previousSize.y);
       composerTargets.forEach((target, index) => {
         target.samples = previousSamples[index];
       });
-      composer.setSize(previousSize.x, previousSize.y);
+      composer.setPixelRatio(previousComposerRatio);
       camera.aspect = previousAspect;
       camera.updateProjectionMatrix();
       renderer.shadowMap.needsUpdate = previousShadowNeedsUpdate;
