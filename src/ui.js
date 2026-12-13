@@ -647,12 +647,12 @@ export function createUI() {
 
   // Wheel images: keep file names and requested display order together.
   const wheelOptions = [
-    { file: "Standard_Option.png", name: "Standard Option" },
-    { file: "Lightweaight_Option.png", name: "Lightweight Option" },
-    { file: "Esclusive_Option.png", name: "Exclusive Option" },
+    { file: "Standard_Option.png", fullscreenFile: "standard-fullscreen.webp", name: "Standard Option" },
+    { file: "Lightweaight_Option.png", fullscreenFile: "lightweight-fullscreen.webp", name: "Lightweight Option" },
+    { file: "Esclusive_Option.png", fullscreenFile: "exclusive-fullscreen.webp", name: "Exclusive Option" },
   ];
 
-  wheelOptions.forEach(({ file, name }) => {
+  wheelOptions.forEach(({ file, fullscreenFile, name }) => {
     const button = document.createElement("button");
     button.type = "button";
     button.className = "option-card wheel-card";
@@ -669,7 +669,12 @@ export function createUI() {
     image.decoding = "async";
     const label = document.createElement("strong");
     label.textContent = name;
-    button.append(image, label);
+    const picture = document.createElement("picture");
+    const source = document.createElement("source");
+    source.srcset = `${import.meta.env.BASE_URL}images/wheels/${fullscreenFile}`;
+    source.media = "not all";
+    picture.append(source, image);
+    button.append(picture, label);
     button.onclick = () => {
       state.wheels = name;
       actions.wheels?.(name);
@@ -997,8 +1002,8 @@ export function createUI() {
   const expandedViewerClass = "viewer-expanded";
   const sceneTools = sceneToggle.closest(".scene-tools");
   function syncFullscreenPanelSize() {
-    viewerElement.style.setProperty("--fullscreen-toolbar-height", `${sceneTools.offsetHeight}px`);
-    viewerElement.style.setProperty("--fullscreen-toggle-height", `${sceneToggle.offsetHeight}px`);
+    viewerElement.style.setProperty("--fullscreen-toolbar-height", `${sceneTools.getBoundingClientRect().height}px`);
+    viewerElement.style.setProperty("--fullscreen-toggle-height", `${sceneToggle.getBoundingClientRect().height}px`);
   }
   new ResizeObserver(syncFullscreenPanelSize).observe(sceneTools);
   const viewsHome = document.createComment("Camera views");
@@ -1017,6 +1022,7 @@ export function createUI() {
   }
   const optionSections = [...document.querySelectorAll(".options > .option-section")];
   const optionSectionsEnd = document.querySelector(".options > .build-summary");
+  const fullscreenWheelSources = document.querySelectorAll("#wheel-options picture source");
   const fullscreenOptions = document.createElement("details");
   fullscreenOptions.className = "fullscreen-options";
   fullscreenOptions.hidden = true;
@@ -1027,6 +1033,9 @@ export function createUI() {
   function syncFullscreenOptions(expanded) {
     if (fullscreenOptions.hidden === !expanded) return;
     fullscreenOptions.hidden = !expanded;
+    for (const source of fullscreenWheelSources) {
+      source.media = expanded ? "(hover: hover) and (pointer: fine)" : "not all";
+    }
     if (expanded) {
       fullscreenOptionsContent.append(...optionSections);
     } else {

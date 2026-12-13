@@ -566,6 +566,9 @@ h2 {
   background: #f5f6f5;
   border-radius: 4px;
 }
+.wheel-card picture {
+  display: contents;
+}
 /* Wheel photographs use square cards with the full image visible. */
 .option-card .wheel-option-image {
   display: block;
@@ -575,6 +578,11 @@ h2 {
   object-fit: contain;
   border-radius: 4px;
   background: #f5f6f5;
+}
+@media (hover: hover) and (pointer: fine) {
+  .fullscreen-options-content .wheel-card .wheel-option-image {
+    aspect-ratio: 2 / 1;
+  }
 }
 .seat-option-preview {
   display: grid;
@@ -1818,5 +1826,66 @@ html[data-theme="dark"] .fullscreen-options-content :is(.wheel-card, .seat-card)
     padding: 6px 9px;
     border-radius: 8px;
     background: rgb(32 39 46 / 90%);
+  }
+}
+
+.fullscreen-options-content {
+  scrollbar-width: thin;
+  scrollbar-color: #ffffff70 transparent;
+}
+.fullscreen-options-content::-webkit-scrollbar {
+  width: 6px;
+}
+.fullscreen-options-content::-webkit-scrollbar-track {
+  background: transparent;
+}
+.fullscreen-options-content::-webkit-scrollbar-thumb {
+  background: #ffffff70;
+  border-radius: 6px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  @container viewer (min-width: 1000px) {
+    .fullscreen-options {
+      --fullscreen-swatch-height: clamp(135px, 9vw, 218px);
+    }
+    .fullscreen-options[open] {
+      width: clamp(320px, 19cqw, 430px);
+    }
+    .fullscreen-options-content #paint-swatches {
+      --swatch-height: var(--fullscreen-swatch-height);
+    }
+    #viewer:is(:fullscreen, .viewer-expanded) .scene-tools {
+      --scene-control-height: clamp(42px, 2.55cqw, 66px);
+      padding: clamp(8px, .48cqw, 13px);
+    }
+    #viewer:is(:fullscreen, .viewer-expanded) .scene-toolbar {
+      width: clamp(382px, 25cqw, 620px);
+      gap: clamp(4px, .35cqw, 9px);
+    }
+    #viewer:is(:fullscreen, .viewer-expanded) .scene-toolbar button {
+      height: var(--scene-control-height);
+      padding-inline: clamp(8px, .65cqw, 17px);
+      font-size: clamp(12px, .75cqw, 19px);
+    }
+    #viewer:is(:fullscreen, .viewer-expanded) .scene-toolbar svg {
+      width: clamp(18px, 1.15cqw, 29px);
+      height: clamp(18px, 1.15cqw, 29px);
+    }
+    #viewer:is(:fullscreen, .viewer-expanded) .scene-settings .time-options button {
+      font-size: clamp(11px, .68cqw, 17px);
+    }
+    .fullscreen-views-open > .view-navigation {
+      --view-arrow-width: clamp(22px, 1.25cqw, 32px);
+      width: clamp(280px, 17cqw, 440px);
+      grid-template-columns: var(--view-arrow-width) minmax(0, 1fr) var(--view-arrow-width);
+    }
+    .fullscreen-views-open .view-scroll-button {
+      width: var(--view-arrow-width);
+    }
+    .fullscreen-views-open .view-scroll-button svg {
+      width: min(100%, clamp(16px, .9cqw, 23px));
+      height: clamp(16px, .9cqw, 23px);
+    }
   }
 }
