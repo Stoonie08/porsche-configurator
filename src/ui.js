@@ -920,6 +920,9 @@ export function createUI() {
   // Environment controls
   const scenePanel = document.querySelector("#scene-settings");
   const sceneToggle = document.querySelector("#scene-toggle");
+  const compactLandscape = matchMedia(
+    "(orientation: landscape) and (max-height: 500px) and (max-width: 950px)",
+  );
   let sceneAnimation;
   const desktopSceneMotion = matchMedia(
     "(hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference)",
@@ -932,6 +935,7 @@ export function createUI() {
     return { width: `${scenePanel.getBoundingClientRect().width}px`, paddingRight, marginRight, overflow: "hidden" };
   }
   function toggleScene(open) {
+    if (open && compactLandscape.matches && isViewerFullscreen()) fullscreenOptions.open = false;
     const start = sceneFrame();
     sceneAnimation?.cancel();
     sceneToggle.setAttribute("aria-expanded", String(open));
@@ -1003,7 +1007,6 @@ export function createUI() {
   const sceneTools = sceneToggle.closest(".scene-tools");
   function syncFullscreenPanelSize() {
     viewerElement.style.setProperty("--fullscreen-toolbar-height", `${sceneTools.getBoundingClientRect().height}px`);
-    viewerElement.style.setProperty("--fullscreen-toggle-height", `${sceneToggle.getBoundingClientRect().height}px`);
   }
   new ResizeObserver(syncFullscreenPanelSize).observe(sceneTools);
   const viewsHome = document.createComment("Camera views");
@@ -1029,6 +1032,11 @@ export function createUI() {
   fullscreenOptions.innerHTML = '<summary>Options &amp; colors</summary><div class="fullscreen-options-content"></div>';
   const fullscreenOptionsContent = fullscreenOptions.querySelector(".fullscreen-options-content");
   viewerElement.append(fullscreenOptions);
+  fullscreenOptions.addEventListener("toggle", () => {
+    if (fullscreenOptions.open && compactLandscape.matches && sceneToggle.getAttribute("aria-expanded") === "true") {
+      toggleScene(false);
+    }
+  });
 
   function syncFullscreenOptions(expanded) {
     if (fullscreenOptions.hidden === !expanded) return;
