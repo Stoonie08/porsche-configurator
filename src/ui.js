@@ -3,6 +3,11 @@ import "./style.css";
 import "./header-logo.css";
 import { bindThemeSelector } from "./theme.js";
 
+const portfolioOrigins = new Set([
+  "https://stoneyjimenez.com",
+  "https://www.stoneyjimenez.com",
+]);
+
 const eyeIcon = `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6">
             <g class="eye-icon-open">
               <path d="M2 12Q12 2 22 12Q12 22 2 12Z" stroke-linejoin="round"/>
@@ -1002,6 +1007,7 @@ export function createUI() {
     actions.autoRotate?.(enabled);
   };
   const fullscreenButton = document.querySelector("#viewer-fullscreen");
+  const portfolioOrigin = new URLSearchParams(window.location.search).get("portfolioOrigin");
   const viewerElement = document.querySelector("#viewer");
   const expandedViewerClass = "viewer-expanded";
   const sceneTools = sceneToggle.closest(".scene-tools");
@@ -1065,6 +1071,12 @@ export function createUI() {
     fullscreenButton.querySelector("path").setAttribute("d", expanded
       ? "M3 9h6V3M21 9h-6V3M3 15h6v6M21 15h-6v6"
       : "M9 3H3v6M15 3h6v6M3 15v6h6M21 15v6h-6");
+    if (window.parent !== window && portfolioOrigins.has(portfolioOrigin)) {
+      window.parent.postMessage(
+        { type: "porsche-configurator:fullscreen", active: expanded },
+        portfolioOrigin,
+      );
+    }
   }
   function setExpandedViewer(expanded) {
     viewerElement.classList.toggle(expandedViewerClass, expanded);
