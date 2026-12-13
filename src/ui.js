@@ -1009,12 +1009,21 @@ export function createUI() {
   const fullscreenButton = document.querySelector("#viewer-fullscreen");
   const portfolioOrigin = new URLSearchParams(window.location.search).get("portfolioOrigin");
   const viewerElement = document.querySelector("#viewer");
+  // iOS browsers share WebKit, but Safari can draw under the landscape cutout.
+  const mobileSafari = /Version\/\S+.*Mobile\/\S+.*Safari\//.test(navigator.userAgent);
+  viewerElement.classList.toggle("mobile-safari", mobileSafari);
   const expandedViewerClass = "viewer-expanded";
   const sceneTools = sceneToggle.closest(".scene-tools");
   function syncFullscreenPanelSize() {
-    viewerElement.style.setProperty("--fullscreen-toolbar-height", `${sceneTools.getBoundingClientRect().height}px`);
+    if (!viewerElement.classList.contains("fullscreen-views-open")) return;
+    const toolbar = sceneTools.getBoundingClientRect();
+    const needsSecondRow = viewNavigation.getBoundingClientRect().right + 4 > toolbar.left;
+    viewNavigation.style.setProperty("--view-lift", needsSecondRow ? `${toolbar.height + 4}px` : "0px");
   }
-  new ResizeObserver(syncFullscreenPanelSize).observe(sceneTools);
+  const panelObserver = new ResizeObserver(syncFullscreenPanelSize);
+  panelObserver.observe(sceneTools);
+  panelObserver.observe(viewerElement);
+  panelObserver.observe(viewNavigation);
   const viewsHome = document.createComment("Camera views");
   viewNavigation.before(viewsHome);
   function syncFullscreenViews(expanded) {
