@@ -1,4 +1,6 @@
+import { createOverviewTitle } from "./overview_title.js";
 import { createTireParallax } from "./tire_parallax.js";
+import { createLightFloorReflection } from "./light_floor.js";
 import { createLocalReflections, isChromeDetail } from "./local_reflections.js";
 let localReflections = null;
 import {
@@ -167,6 +169,13 @@ function refreshLightStudioPanoramas() {
 
 let greenStudio = null;
 let groundMesh = null;
+let lightFloorReflection = null;
+let reflectionStrength = 0.4;
+function syncFloorReflection() {
+  if (!lightFloorReflection) return;
+  lightFloorReflection.material.uniforms.strength.value = reflectionStrength;
+  lightFloorReflection.visible = backgroundMode === "studio" && reflectionStrength > 0;
+}
 let backgroundMode = GREEN_STUDIO;
 const dynamicHdrMarksStorageKey = "porsche-configurator-dynamic-hdr-reference-v2";
 const dynamicHdrMarkBounds = {
@@ -504,7 +513,7 @@ function applyTimeVariant() {
 let groundMaterial = null;
 // Floor settings: used both at model load and when switching Day/Night.
 const groundSettings = {
-  day: { color: "#d7dddf", roughness: 0.1 },
+  day: { color: "#d7dddf", roughness: 0.03 },
   night: { color: "#9b9b9b", roughness: 0.8 },
 };
 function applyGroundAppearance() {
@@ -977,6 +986,34 @@ window.setHeadlightBloom = (changes = {}) => {
 };
 
 let activeView = "Overview";
+const overviewTitle = createOverviewTitle();
+scene.add(overviewTitle);
+let titleOpacity = 1;
+let titleDismissed = false;
+const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+
+function updateOverviewTitle(delta) {
+  if (!presets.Overview) return;
+  const show = activeView === "Overview" && !titleDismissed && !transition;
+  const step = reducedMotion.matches ? 1 : delta / 0.2;
+  titleOpacity = THREE.MathUtils.clamp(titleOpacity + (show ? step : -step), 0, 1);
+  overviewTitle.visible = titleOpacity > 0;
+  viewer.classList.toggle("showing-overview-title", overviewTitle.visible);
+  if (!overviewTitle.visible) return;
+
+  // Place the lettering beyond the car while keeping the composition screen-relative.
+  const depth = camera.position.length() + 4;
+  const height = 2 * depth * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
+  const scale = height * Math.min(0.27, camera.aspect * 0.17);
+  overviewTitle.scale.setScalar(scale);
+  overviewTitle.quaternion.copy(camera.quaternion);
+  overviewTitle.position.copy(camera.position);
+  overviewTitle.translateZ(-depth);
+  // Leave room for the camera and overlay buttons on narrow screens.
+  const top = viewer.clientWidth < 520 ? Math.max(0.07, 50 / viewer.clientHeight) : 0.07;
+  overviewTitle.translateY(height * (0.5 - top) - scale / 2);
+  overviewTitle.material.opacity = (backgroundMode === "studio" ? 0.65 : 0.15) * titleOpacity;
+}
 let tireViewPanEnabled = false;
 
 const dofSettings = {
@@ -1466,6 +1503,26 @@ bloomThresholdSlider.addEventListener("input", () => {
 });
 hdriControls.insertBefore(bloomThresholdLabel, document.querySelector("#dev-fine-adjustments"));
 
+if (import.meta.env.DEV) {
+  const label = document.createElement("label");
+  label.htmlFor = "floor-reflection";
+  label.innerHTML = `
+    Floor reflection (Light)
+    <output for="floor-reflection"></output>
+    <input id="floor-reflection" type="range" min="0" max="100">
+  `;
+  const slider = label.querySelector("input");
+  const output = label.querySelector("output");
+  slider.value = String(Math.round(reflectionStrength * 100));
+  output.value = `${slider.value}%`;
+  slider.addEventListener("input", () => {
+    output.value = `${slider.value}%`;
+    reflectionStrength = slider.valueAsNumber / 100;
+    syncFloorReflection();
+  });
+  bloomThresholdLabel.after(label);
+}
+
 let directionalLightScale = 0.5;
 const directionalLightLabel = document.createElement("label");
 directionalLightLabel.htmlFor = "directional-light-intensity";
@@ -1711,6 +1768,7 @@ function applyStudioPreset() {
   }
   if (groundMesh) {
     groundMesh.visible = !green;
+    syncFloorReflection();
     if (greenStudio) {
       greenStudio.floor.position.copy(groundMesh.position);
       greenStudio.floor.visible = green;
@@ -1805,6 +1863,26 @@ const elasticOrbitSettings = {
   resistance: 2.5, // Higher = harder to drag beyond 90 degrees.
   returnDuration: 200, // Milliseconds to return on release.
 };
+
+// The lowest safe orbit angle changes with zoom and the current pan target.
+// Keep the orbit radius fixed so dragging against the floor can't zoom in.
+const groundOffset = new THREE.Vector3();
+function keepCameraAboveGround() {
+  if (!groundMesh) return;
+  const floor = groundMesh.position.y + camera.near * 2;
+  if (camera.position.y >= floor) return;
+  const target = controls.target;
+  groundOffset.subVectors(camera.position, target);
+  const radiusSq = groundOffset.lengthSq();
+  if (controls.enablePan) target.y = Math.max(target.y, floor);
+  const height = floor - target.y;
+  groundOffset.y = 0;
+  groundOffset.setLength(Math.sqrt(Math.max(0, radiusSq - height * height)));
+  camera.position.copy(target).add(groundOffset);
+  camera.position.y = floor;
+  camera.lookAt(target);
+  camera.updateMatrixWorld();
+}
 
 controls.screenSpacePanning = false;
 const elasticOrbit = installElasticOrbit(
@@ -1976,6 +2054,7 @@ function installElasticOrbit(orbit, orbitCamera, settings) {
         orbitCamera.lookAt(orbit.target);
         orbitCamera.updateMatrixWorld();
       }
+      keepCameraAboveGround();
       return changed;
     }
     const before = readAngle();
@@ -2002,6 +2081,7 @@ function installElasticOrbit(orbit, orbitCamera, settings) {
       setAngle(THREE.MathUtils.lerp(returning.angle, start, ease));
       if (t === 1) returning = null;
     }
+    keepCameraAboveGround();
     return changed;
   };
 
@@ -2125,6 +2205,9 @@ function moveTo(view) {
   transition = createViewTransition(from, view);
 }
 
+controls.addEventListener("change", () => {
+  if (!autoFrame && !transition) titleDismissed = true;
+});
 controls.addEventListener("start", () => {
   autoFrame = false;
   controls.autoRotate = false;
@@ -2168,6 +2251,7 @@ ui.connect({
 
   view(name) {
     activeView = name;
+    titleDismissed = name !== "Overview";
     ui.showNavigationTip(Boolean(doorControls?.count));
     autoFrame = name !== "Tire" && !presets[name]?.interior;
     moveTo(autoFrame ? fitView(presets[name]) : presets[name]);
@@ -2195,6 +2279,7 @@ ui.connect({
     transition = null;
     autoFrame = false;
     controls.enableDamping = true;
+    if (enabled) titleDismissed = true;
     controls.autoRotate = enabled;
     controls.autoRotateSpeed = 1;
     ui.manualView();
@@ -2329,7 +2414,7 @@ loader.load(
         // Only the probe capture is neutralized; the viewer's blue gradient,
         // sharp horizon, floor and shadows remain untouched.
         const previousBackground = scene.background;
-        const hidden = [greenStudio?.floor, groundMesh, contactShadowPlane]
+        const hidden = [greenStudio?.floor, groundMesh, contactShadowPlane, overviewTitle]
           .filter(Boolean).map(object => [object, object.visible]);
         scene.background = new THREE.Color(0x808080);
         for (const [object] of hidden) object.visible = false;
@@ -2343,16 +2428,20 @@ loader.load(
     window.refreshLocalReflections = () => localReflections?.refresh();
     const groundY = carBounds.min.y;
 
-    // Ground fade texture
+    // Light studio only. Keep the floor solid under the car, then ease
+    // into the backdrop without a dense ring at the horizon.
     const fadeCanvas = document.createElement("canvas");
     fadeCanvas.width = 512;
     fadeCanvas.height = 512;
 
     const ctx = fadeCanvas.getContext("2d");
-    const gradient = ctx.createRadialGradient(256, 256, 100, 256, 256, 250);
-
-    gradient.addColorStop(0, "white");
-    gradient.addColorStop(1, "black");
+    const gradient = ctx.createRadialGradient(256, 256, 40, 256, 256, 256);
+    for (let i = 0; i <= 32; i++) {
+      const t = i / 32;
+      const opacity = 1 - THREE.MathUtils.smoothstep(t, 0, 1);
+      const value = Math.round(255 * opacity * opacity);
+      gradient.addColorStop(t, `rgb(${value}, ${value}, ${value})`);
+    }
 
     ctx.fillStyle = gradient;
     ctx.fillRect(0, 0, 512, 512);
@@ -2830,6 +2919,8 @@ loader.load(
 
     contactShadowPlane = contactShadow;
     scene.add(contactShadow);
+    lightFloorReflection = createLightFloorReflection(ground, [baseShadowPlane, contactShadow, overviewTitle]);
+    syncFloorReflection();
     sun.target.position.set(0, groundY + 0.5, 0);
     oppositeSun.target.position.copy(sun.target.position);
 
@@ -3030,6 +3121,7 @@ renderer.setAnimationLoop(() => {
     );
 
     camera.lookAt(controls.target);
+    keepCameraAboveGround();
     camera.updateProjectionMatrix();
     ui.syncFov(camera.fov);
 
@@ -3049,6 +3141,7 @@ renderer.setAnimationLoop(() => {
   updateDistanceDof(frameTime);
   tireParallax.update(activeView === "Tire");
   localReflections?.update(frameTime);
+  updateOverviewTitle(frameDelta);
   composer.render();
   if (reflectionOrbEnabled && reflectionOrbScene && reflectionOrbCamera) {
     const viewportSize = renderer.getSize(new THREE.Vector2());
@@ -3114,6 +3207,9 @@ if (import.meta.hot) import.meta.hot.dispose(() => {
   if (dynamicHdrProbeRefreshTimer !== null) clearTimeout(dynamicHdrProbeRefreshTimer);
   doorControls?.dispose();
   greenStudio?.dispose();
+  lightFloorReflection?.dispose();
+  overviewTitle.geometry.dispose();
+  overviewTitle.material.dispose();
   loadingScreen.dispose();
   if (reflectionOrbVisibilityHandler) {
     window.removeEventListener("porsche-admin-visibility", reflectionOrbVisibilityHandler);
