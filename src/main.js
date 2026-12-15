@@ -1,4 +1,5 @@
 import { createOverviewTitle } from "./overview_title.js";
+import { createRimEditor } from "./rim_editor.js";
 import { createTireParallax } from "./tire_parallax.js";
 import { createLightFloorReflection } from "./light_floor.js";
 import { createLocalReflections, isChromeDetail } from "./local_reflections.js";
@@ -268,6 +269,7 @@ function applyModelWireframe() {
   });
 }
 let wheelVariantController = null;
+let syncRimEditor;
 let selectedWheelOption = "Standard Option";
 let selectedPaintColor = null;
 const originalPaintColors = new WeakMap();
@@ -498,6 +500,7 @@ function refreshTimePaintMaterials() {
   });
   isolateRimMaterials(timeVariantRoot);
   isolateReflectiveDetails(timeVariantRoot);
+  syncRimEditor?.(selectedWheelOption);
   tireParallax.apply(timeVariantRoot);
   brightenCabinSurfaces(timeVariantRoot);
   applyModelWireframe();
@@ -2223,6 +2226,7 @@ ui.connect({
   wheels(option) {
     selectedWheelOption = option;
     wheelVariantController?.apply(option);
+    syncRimEditor?.(option);
   },
 
   tireViewPan(enabled) {
@@ -3019,6 +3023,9 @@ loader.load(
     }
 
     // Switch before revealing the model; keep paint controls in sync.
+    if (import.meta.env.DEV) {
+      syncRimEditor = createRimEditor(hdriControls, timeVariantRoot, () => localReflections?.refresh());
+    }
     applyTimeVariant();
     refreshTimePaintMaterials();
 

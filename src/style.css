@@ -132,6 +132,7 @@ canvas {
   max-width: calc(100% - 122px);
 }
 /* Frosted glass viewer controls */
+#still-panel,
 .scene-tools,
 .fullscreen-options,
 .fullscreen-views-open > .view-navigation {
@@ -392,6 +393,7 @@ html.viewer-expanded body {
 @supports not (
   (backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))
 ) {
+  #still-panel,
   .scene-tools,
   .fullscreen-options,
   .fullscreen-views-open > .view-navigation {
@@ -1212,6 +1214,20 @@ header.porsche-site-header { position: relative; }
 }
 :is(#toggle-viewer-overlays, #viewer-render-image):is(:hover, :focus-visible)::before {
   background-color: #ffffff90;
+}
+#still-panel {
+  border-radius: 20px;
+  color: #fff;
+  --capture-status: #e0e6ec;
+}
+#still-status {
+  color: var(--capture-status);
+}
+@supports (backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px)) {
+  body:has(#viewer [data-time="day"][aria-pressed="true"]) #still-panel {
+    color: #202528;
+    --capture-status: #4e565c;
+  }
 }
 #viewer-render-image {
   right: 52px;

@@ -83,6 +83,7 @@ export function createStillExportController({
   stillButton.addEventListener("click", onRenderButtonClick);
 
   const stillPanel = document.createElement("div");
+  stillPanel.id = "still-panel";
   Object.assign(stillPanel.style, {
     display: "none",
     position: "fixed",
@@ -90,14 +91,7 @@ export function createStillExportController({
     width: "min(210px, calc(100vw - 24px))",
     padding: "14px",
     boxSizing: "border-box",
-    border: "1px solid rgba(255,255,255,.55)",
-    borderRadius: "20px",
-    background: "rgba(225,230,234,.18)",
-    backdropFilter: "blur(16px) saturate(130%)",
-    webkitBackdropFilter: "blur(16px) saturate(130%)",
-    color: "#202528",
     font: "13px system-ui, sans-serif",
-    boxShadow: "0 8px 22px rgba(30,35,40,.09)",
   });
   stillPanel.innerHTML = `
     <div style="font-weight:650;font-size:16px;margin-bottom:10px">Capture</div>
@@ -109,7 +103,7 @@ export function createStillExportController({
     </select>
     <label style="display:flex;align-items:center;gap:8px;margin:0 0 10px;font-size:12px;cursor:pointer"><input id="still-masked" type="checkbox" ${mobile ? "" : "checked"} style="accent-color:#202528">Also save transparent PNG (car only)</label>
     <button id="still-export" style="display:block;width:100%;padding:10px;border:1px solid rgba(255,255,255,.25);border-radius:12px;background:#202528;color:#fff;font:600 14px system-ui;cursor:pointer">Capture</button>
-    <div id="still-status" role="status" style="display:none;margin-top:8px;line-height:1.35;color:#4e565c;font-size:11px;overflow-wrap:anywhere" aria-live="polite"></div>
+    <div id="still-status" role="status" style="display:none;margin-top:8px;line-height:1.35;font-size:11px;overflow-wrap:anywhere" aria-live="polite"></div>
   `;
   document.body.append(stillPanel);
 
