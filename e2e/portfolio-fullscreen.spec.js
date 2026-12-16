@@ -82,6 +82,14 @@ test.describe("landscape touch controls", () => {
       };
     });
     await expect.poll(layout).toMatchObject({ left: 4, aligned: true });
+    const gaps = await frame.locator("#viewer").evaluate(viewer => {
+      function gap(selector) {
+        const [first, second] = viewer.querySelectorAll(selector);
+        return second.getBoundingClientRect().left - first.getBoundingClientRect().right;
+      }
+      return [gap(".view-thumbnail"), gap(".background-art")];
+    });
+    expect(gaps[0]).toBeCloseTo(gaps[1], 1);
     await iframe.evaluate(element => { element.width = "568"; });
     await expect.poll(layout).toMatchObject({ left: 4, stacked: true });
     await iframe.evaluate(element => { element.width = "725"; });

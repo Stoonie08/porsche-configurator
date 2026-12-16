@@ -58,6 +58,7 @@ export function createStillExportController({
   composer,
   camera,
   scene,
+  beforeRender,
   getDofModel,
   getActiveView,
   getPaintLabel,
@@ -182,6 +183,7 @@ export function createStillExportController({
       stillStatus.textContent = `Rendering ${renderWidth} × ${renderHeight}…`;
       stillExport.disabled = true;
       await new Promise(resolve => requestAnimationFrame(resolve));
+      beforeRender?.();
       renderer.setPixelRatio(1);
       renderer.setSize(renderWidth, renderHeight, false);
       composer.setPixelRatio(1);

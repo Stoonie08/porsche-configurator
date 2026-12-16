@@ -49,8 +49,8 @@ export function createLocalReflections(renderer, scene, model, bounds, options =
       material.needsUpdate = true;
     }
   }
-  // Refresh on the next frame; multiple requests before that frame share one capture.
-  function refresh() { if (enabled && !failed) deadline = performance.now(); }
+  // Each request replaces the pending deadline, coalescing rapid paint changes.
+  function refresh(delay = 0) { if (enabled && !failed) deadline = performance.now() + delay; }
   function setEnabled(next) {
     next = Boolean(next);
     if (enabled === next) return;

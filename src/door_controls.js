@@ -7,7 +7,6 @@ export const DOOR_SETTINGS = {
   iconSize: 26,
   insideOpacity: 0.35,
   fadeDuration: 0.2,
-  occlusionInterval: 0.15,
   left: {
     node: 'doorLeft_grp', clip: 'doorLeft_grp_xform_anim',
     handle: [113, 73.6, -51.7], outward: [1, 0, 0],
@@ -20,18 +19,49 @@ export const DOOR_SETTINGS = {
   },
 };
 
+// Small occlusion proxies in the same unscaled GLB coordinates as the handles.
+// Leave the windows and the space between the front seats open for interior views.
+function box(x0, y0, z0, x1, y1, z1) {
+  return new THREE.Box3(new THREE.Vector3(x0, y0, z0), new THREE.Vector3(x1, y1, z1));
+}
+const bodyBoxes = [
+  box(-115, 26, 94, 115, 85, 219),    // front fenders
+  box(-121, 27, -213, 121, 100, -79), // rear quarters
+  box(-79, 151, -114, 79, 160, 15),   // roof
+  box(-86, 52, 67, 86, 108, 97),      // dashboard
+  box(-81, 37, -69, -21, 124, -42),   // seats
+  box(21, 37, -69, 81, 124, -42),
+];
+const doorBoxes = {
+  left: box(94, 33, -73, 111, 103, 89),
+  right: box(-111, 33, -73, -94, 103, 89),
+};
+
 export function createDoorControls({ root, clips, camera, canvas, viewer, onToggle }) {
   const mixer = new THREE.AnimationMixer(root);
   const doors = [];
-  const raycaster = new THREE.Raycaster();
+  const ray = new THREE.Ray();
+  const inverse = new THREE.Matrix4();
+  const hit = new THREE.Vector3();
+  const localHandle = new THREE.Vector3();
+
+  // Test the camera-to-handle segment, never geometry beyond the handle.
+  function blockedBy(node, boxes) {
+    inverse.copy(node.matrixWorld).invert();
+    localHandle.copy(world).applyMatrix4(inverse);
+    ray.origin.copy(cameraPosition).applyMatrix4(inverse);
+    ray.direction.subVectors(localHandle, ray.origin).normalize();
+    const distanceSq = ray.origin.distanceToSquared(localHandle);
+    for (const bounds of boxes) {
+      if (ray.intersectBox(bounds, hit) && ray.origin.distanceToSquared(hit) < distanceSq) return true;
+    }
+    return false;
+  }
   const world = new THREE.Vector3();
   const projected = new THREE.Vector3();
   const cameraPosition = new THREE.Vector3();
   const direction = new THREE.Vector3();
   const normal = new THREE.Vector3();
-  const blockers = [];
-  let elapsed = 0;
-  let lastOcclusion = -Infinity;
   let disposed = false;
   const previousPosition = viewer.style.position;
   const changedPosition = getComputedStyle(viewer).position === 'static';
@@ -82,12 +112,6 @@ export function createDoorControls({ root, clips, camera, canvas, viewer, onTogg
   overlay.className = 'porsche-door-hotspots';
   viewer.append(style, overlay);
 
-  root.traverse(object => {
-    if (!object.isMesh) return;
-    const materials = Array.isArray(object.material) ? object.material : [object.material];
-    if (materials.some(m => m && !m.transparent && !(m.transmission > 0))) blockers.push(object);
-  });
-
   for (const side of ['left', 'right']) {
     const config = DOOR_SETTINGS[side];
     const node = root.getObjectByName(config.node);
@@ -128,7 +152,7 @@ export function createDoorControls({ root, clips, camera, canvas, viewer, onTogg
     button.hidden = true;
     overlay.appendChild(button);
     const door = {
-      side, node, action, clip, button, time:0, target:0, occluded:false,
+      side, node, action, clip, button, time:0, target:0, blockers:[doorBoxes[side]],
       opacity:0,
       handle:new THREE.Vector3(...config.handle),
       outward:new THREE.Vector3(...config.outward),
@@ -159,7 +183,6 @@ export function createDoorControls({ root, clips, camera, canvas, viewer, onTogg
   function update(deltaSeconds) {
     if (disposed) return;
     const dt = Math.min(Math.max(deltaSeconds || 0, 0), 0.1);
-    elapsed += dt;
     let moving = false;
     for (const door of doors) {
       const difference = door.target - door.time;
@@ -171,17 +194,13 @@ export function createDoorControls({ root, clips, camera, canvas, viewer, onTogg
 
     }
     if (moving) mixer.update(0);
-    root.updateWorldMatrix(true, true);
+    for (const door of doors) door.node.updateWorldMatrix(true, false);
     camera.updateMatrixWorld();
     camera.getWorldPosition(cameraPosition);
     const canvasRect = canvas.getBoundingClientRect();
     const viewerRect = viewer.getBoundingClientRect();
-    const testOcclusion = elapsed - lastOcclusion >= DOOR_SETTINGS.occlusionInterval;
-    if (testOcclusion) lastOcclusion = elapsed;
-    const visibleBlockers = testOcclusion ? blockers.filter(mesh => {
-      for (let p = mesh; p; p = p.parent) if (!p.visible) return false;
-      return true;
-    }) : null;
+    const offsetX = canvasRect.left - viewerRect.left - viewer.clientLeft + viewer.scrollLeft;
+    const offsetY = canvasRect.top - viewerRect.top - viewer.clientTop + viewer.scrollTop;
 
     for (const door of doors) {
       world.copy(door.handle).applyMatrix4(door.node.matrixWorld);
@@ -194,20 +213,9 @@ export function createDoorControls({ root, clips, camera, canvas, viewer, onTogg
       const inFrame = canvasRect.width > 0 && canvasRect.height > 0 &&
         projected.z > -1 && projected.z < 1 &&
         Math.abs(projected.x) < 0.98 && Math.abs(projected.y) < 0.98;
-      if (inFrame && testOcclusion) {
-        direction.subVectors(world, cameraPosition);
-        const distance = direction.length();
-        raycaster.set(cameraPosition, direction.normalize());
-        raycaster.near = 0;
-        raycaster.far = Math.max(0, distance - 0.012);
-        // Ignore this door's own panels: its inside face should retain a faded control.
-        const otherParts = visibleBlockers.filter(mesh => {
-          for (let p = mesh; p; p = p.parent) if (p === door.node) return false;
-          return true;
-        });
-        door.occluded = raycaster.intersectObjects(otherParts, false).length > 0;
-      }
-      const blocked = !hierarchyVisible || !inFrame || door.occluded;
+      // Ignore the handle's own door so its inside face remains clickable.
+      const blocked = !hierarchyVisible || !inFrame || blockedBy(door.node.parent, bodyBoxes)
+        || doors.some(other => other !== door && other.node.visible && blockedBy(other.node, other.blockers));
       const targetOpacity = blocked ? 0 : facing ? 1 : DOOR_SETTINGS.insideOpacity;
       const fadeStep = dt / Math.max(0.01, DOOR_SETTINGS.fadeDuration);
       door.opacity += Math.sign(targetOpacity - door.opacity) * Math.min(Math.abs(targetOpacity - door.opacity), fadeStep);
@@ -217,8 +225,8 @@ export function createDoorControls({ root, clips, camera, canvas, viewer, onTogg
       door.button.tabIndex = blocked ? -1 : 0;
       door.button.hidden = door.opacity <= 0.001;
       if (!door.button.hidden) {
-        const x = canvasRect.left - viewerRect.left - viewer.clientLeft + viewer.scrollLeft + (projected.x + 1) * canvasRect.width / 2;
-        const y = canvasRect.top - viewerRect.top - viewer.clientTop + viewer.scrollTop + (1 - projected.y) * canvasRect.height / 2;
+        const x = offsetX + (projected.x + 1) * canvasRect.width / 2;
+        const y = offsetY + (1 - projected.y) * canvasRect.height / 2;
         door.button.style.transform = `translate(${x}px, ${y}px) translate(-50%, -50%)`;
       }
     }

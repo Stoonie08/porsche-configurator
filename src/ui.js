@@ -1090,6 +1090,7 @@ export function createUI() {
   function setExpandedViewer(expanded) {
     viewerElement.classList.toggle(expandedViewerClass, expanded);
     document.documentElement.classList.toggle(expandedViewerClass, expanded);
+    viewerElement.dispatchEvent(new Event("viewer-expansion-change"));
     syncFullscreenButton();
   }
   const portraitTouch = matchMedia("(pointer: coarse) and (orientation: portrait)");

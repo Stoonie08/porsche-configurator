@@ -1,3 +1,5 @@
+import { createPerformanceOverlay } from "./performance_overlay.js";
+import { createTouchMotion } from "./touch_motion.js";
 import { createOverviewTitle } from "./overview_title.js";
 import { createRimEditor } from "./rim_editor.js";
 import { createTireParallax } from "./tire_parallax.js";
@@ -809,10 +811,19 @@ const camera = new THREE.PerspectiveCamera(
 camera.position.set(5, 3, 5);
 
 // Renderer
-const renderer = new THREE.WebGLRenderer({
-  antialias: true,
-  preserveDrawingBuffer: true, // Allows reliable PNG capture after composer.render().
-});
+const touchDevice = window.matchMedia("(pointer: coarse)").matches;
+function createRenderer() {
+  try {
+    return new THREE.WebGLRenderer({
+      antialias: true,
+      preserveDrawingBuffer: true, // Allows reliable PNG capture after composer.render().
+    });
+  } catch (error) {
+    loadingScreen.error("3D graphics are unavailable. Close other tabs and retry, or open this page in a browser with WebGL 2.");
+    throw error;
+  }
+}
+const renderer = createRenderer();
 
 renderer.setSize(viewer.clientWidth, viewer.clientHeight);
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
@@ -921,6 +932,23 @@ const bokeh = new BokehPass(scene, camera, {
   aperture: 0.003,
   maxblur: 0.008,
 });
+
+// On phones, sample the depth pass at screen center instead of repeatedly
+// raycasting the entire car. Keep the focus uniform for manual focus, the
+// tire crest, and the orbit target when the center ray misses the car.
+if (touchDevice) {
+  bokeh.uniforms.centerFocus = { value: false };
+  const material = bokeh.materialBokeh;
+  material.fragmentShader = material.fragmentShader
+    .replace("uniform float focus;", "uniform float focus; uniform bool centerFocus;")
+    .replace("float factor = ( focus + viewZ );", `
+      float focusDistance = focus;
+      if (centerFocus) {
+        float centerDepth = getDepth(vec2(0.5));
+        if (centerDepth < 1.0) focusDistance = -getViewZ(centerDepth);
+      }
+      float factor = focusDistance + viewZ;`);
+}
 
 // Bokeh renders the scene again using a depth-only material.
 // Preserve the lighting shadow maps during that auxiliary render, and keep
@@ -1058,6 +1086,8 @@ function updateDistanceDof(now) {
     return;
   }
   const tireView = activeView === "Tire";
+  const focusOnCrest = tireView && hasTireCrestFocusPoint;
+  if (touchDevice) bokeh.uniforms.centerFocus.value = dofSettings.autoFocus && !focusOnCrest;
   const distance = framingBounds ? framingBounds.distanceToPoint(camera.position) : Infinity;
   const strength = dofSettings.enabled && framingBounds
     ? 1 - THREE.MathUtils.smoothstep(distance, dofSettings.nearDistance, dofSettings.farDistance)
@@ -1068,8 +1098,10 @@ function updateDistanceDof(now) {
     && (dofNeedsRefocus || (dofAmount > 0.001 && (tireView || now - dofLastFocusTime > 120)))) {
     camera.updateMatrixWorld();
     let focusPoint;
-    if (tireView && hasTireCrestFocusPoint) {
+    if (focusOnCrest) {
       focusPoint = tireCrestFocusPoint;
+    } else if (touchDevice) {
+      focusPoint = controls.target;
     } else {
       dofHits.length = 0;
       dofRay.setFromCamera(dofCenter, camera);
@@ -1133,6 +1165,7 @@ hdriMessage.style.marginTop = "4px";
 hdriLabel.append(hdriMessage);
 // Keep environment selection beside the camera developer settings.
 const hdriControls = document.querySelector("#dev-panel .dev-content");
+const performanceOverlay = import.meta.env.DEV ? createPerformanceOverlay(viewer, hdriControls) : null;
 hdriLabel.style.gridColumn = "1 / -1";
 if (hdriControls) hdriControls.insertBefore(hdriLabel, document.querySelector("#dev-fine-adjustments"));
 
@@ -1604,7 +1637,8 @@ sun.position.set(3, 6, 4);
 sun.castShadow = true;
 sun.shadow.intensity = 1;
 
-sun.shadow.mapSize.set(2048, 2048);
+const sunShadowSize = 2048;
+sun.shadow.mapSize.set(sunShadowSize, sunShadowSize);
 sun.shadow.camera.left = -4;
 sun.shadow.camera.right = 4;
 sun.shadow.camera.top = 4;
@@ -1622,7 +1656,7 @@ const oppositeSun = new THREE.DirectionalLight(0xffffff, 0);
 oppositeSun.position.set(-3, 6, 4);
 oppositeSun.castShadow = true;
 oppositeSun.shadow.intensity = 1;
-oppositeSun.shadow.mapSize.set(2048, 2048);
+oppositeSun.shadow.mapSize.set(sunShadowSize, sunShadowSize);
 oppositeSun.shadow.camera.left = -4;
 oppositeSun.shadow.camera.right = 4;
 oppositeSun.shadow.camera.top = 4;
@@ -1638,7 +1672,7 @@ scene.add(oppositeSun.target);
 const topSun = new THREE.DirectionalLight(0xffffff, 0);
 topSun.position.set(0, 6, 4);
 topSun.castShadow = false;
-topSun.shadow.mapSize.set(2048, 2048);
+topSun.shadow.mapSize.set(sunShadowSize, sunShadowSize);
 topSun.shadow.camera.left = -4;
 topSun.shadow.camera.right = 4;
 topSun.shadow.camera.top = 4;
@@ -1796,24 +1830,26 @@ const navigationFeel = {
   rampDuration: 550, // Milliseconds of continuous movement to reach full speed.
   pauseReset: 200, // Restart gently after a pause.
 };
-installNavigationRamp(controls, renderer.domElement, navigationFeel);
+const touchMotion = installNavigationRamp(controls, renderer.domElement, navigationFeel);
 
 function installNavigationRamp(orbit, element, settings) {
+  const motion = createTouchMotion();
   const pointers = new Set();
   const touchPointers = new Set();
   const drag = { start: null, last: null };
   const wheel = { start: null, last: null, direction: 0 };
   const reset = (state) => { state.start = null; state.last = null; };
-  function progress(state, now) {
+  function progress(state, now, duration = settings.rampDuration) {
     if (state.last === null || now - state.last > settings.pauseReset) {
       state.start = now;
     }
     state.last = now;
-    const t = Math.min(1, Math.max(0, (now - state.start) / settings.rampDuration));
+    const t = Math.min(1, Math.max(0, (now - state.start) / duration));
     return t * t * (3 - 2 * t);
   }
   function setDragSpeed(amount) {
-    orbit.rotateSpeed = (settings.rotateStart + (settings.rotateMax - settings.rotateStart) * amount)
+    const start = touchPointers.size ? 0.32 : settings.rotateStart;
+    orbit.rotateSpeed = (start + (settings.rotateMax - start) * amount)
       * (navigationInterior ? interiorRotationSettings.speedMultiplier : 1);
     const zoomSpeed = touchPointers.size >= 2
       ? settings.pinchZoomSpeed
@@ -1830,17 +1866,37 @@ function installNavigationRamp(orbit, element, settings) {
   }, { capture: true });
   element.addEventListener("pointermove", (event) => {
     if (!orbit.enabled || !pointers.has(event.pointerId)) return;
-    setDragSpeed(progress(drag, performance.now()));
+    const now = performance.now();
+    const touch = touchPointers.has(event.pointerId);
+    if (touch) motion.move(now);
+    setDragSpeed(progress(drag, now, touch ? 100 : settings.rampDuration));
   }, { capture: true });
   function endPointer(event) {
-    pointers.delete(event.pointerId);
+    if (!pointers.delete(event.pointerId)) return;
     touchPointers.delete(event.pointerId);
+    if (event.type === "pointercancel") motion.reset();
     reset(drag);
     setDragSpeed(0);
   }
   window.addEventListener("pointerup", endPointer, { capture: true });
   window.addEventListener("pointercancel", endPointer, { capture: true });
+  function cancelTouches() {
+    // Let OrbitControls release its document listeners and pinch state too.
+    for (const pointerId of [...touchPointers]) {
+      element.dispatchEvent(new PointerEvent("pointercancel", { pointerId, pointerType: "touch", bubbles: true }));
+    }
+    motion.reset();
+  }
+  element.addEventListener("lostpointercapture", event => {
+    if (touchPointers.has(event.pointerId)) cancelTouches();
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) cancelTouches();
+  });
+  document.addEventListener("fullscreenchange", cancelTouches);
+  viewer.addEventListener("viewer-expansion-change", cancelTouches);
   window.addEventListener("blur", () => {
+    cancelTouches();
     pointers.clear();
     touchPointers.clear();
     reset(drag);
@@ -1856,6 +1912,7 @@ function installNavigationRamp(orbit, element, settings) {
     orbit.zoomSpeed = (settings.zoomStart + (settings.zoomMax - settings.zoomStart) * amount)
       * (navigationInterior ? interiorZoomSpeedMultiplier : 1);
   }, { capture: true, passive: true });
+  return { reduceEffects: now => motion.reduceEffects(now, touchPointers.size > 0) };
 }
 
 
@@ -2248,9 +2305,11 @@ ui.connect({
         material.color.set(color);
       }
     });
-    syncStudioPaint();
-    // Keep the Dynamic studio gradient and floor synchronized with the paint.
-    if (backgroundMode === GREEN_STUDIO) applyStudioPreset();
+    // Update the gradient immediately. Let quick taps share a single probe capture.
+    if (backgroundMode === GREEN_STUDIO) {
+      applyStudioPreset();
+      if (touchDevice) localReflections?.refresh(150);
+    }
   },
 
   view(name) {
@@ -3041,6 +3100,7 @@ loader.load(
 
     ui.ready(paintMaterials.length > 0);
     modelReadyForReveal = true;
+    renderer.setAnimationLoop(renderFrame);
 
 
   },
@@ -3070,6 +3130,7 @@ const stillExportController = createStillExportController({
   composer,
   camera,
   scene,
+  beforeRender: () => localReflections?.update(Infinity),
   getDofModel: () => dofModel,
   getActiveView: () => activeView,
   getPaintLabel: () => document.querySelector("#paint-label")?.textContent?.trim(),
@@ -3102,8 +3163,8 @@ new ResizeObserver(() => {
   }
 }).observe(viewer);
 
-// Render loop
-renderer.setAnimationLoop(() => {
+// Start only once the model is ready, avoiding empty frames during download.
+function renderFrame() {
   if (stillExportController.isExporting) return;
   const frameTime = performance.now();
   const frameDelta = previousFrameTime === null ? 0 : (frameTime - previousFrameTime) / 1000;
@@ -3141,7 +3202,9 @@ renderer.setAnimationLoop(() => {
 
   // OrbitControls constraints apply to interaction, not the exterior travel path.
   if (!transition) controls.update(Math.min(frameDelta, 0.1));
+  const doorStart = performanceOverlay?.active ? performance.now() : 0;
   doorControls?.update(frameDelta);
+  const doorMs = doorStart ? performance.now() - doorStart : 0;
 
   // Keep lighting, transparent blending and output conversion consistent
   // in every view. Only the blur pass changes when DOF is toggled.
@@ -3149,7 +3212,19 @@ renderer.setAnimationLoop(() => {
   tireParallax.update(activeView === "Tire");
   localReflections?.update(frameTime);
   updateOverviewTitle(frameDelta);
-  composer.render();
+  // Skip AO on touch devices only during live rendering. Restore the
+  // configured pass for still exports, including mid-gesture captures.
+  const reduced = touchMotion.reduceEffects(frameTime);
+  const blurEnabled = bokeh.enabled;
+  gtao.enabled = globalAOSettings.enabled && !touchDevice && !reduced;
+  bokeh.enabled = blurEnabled && !reduced;
+  if (performanceOverlay?.active) performanceOverlay.sample(frameTime, doorMs, gtao.enabled);
+  try {
+    composer.render();
+  } finally {
+    gtao.enabled = globalAOSettings.enabled;
+    bokeh.enabled = blurEnabled;
+  }
   if (reflectionOrbEnabled && reflectionOrbScene && reflectionOrbCamera) {
     const viewportSize = renderer.getSize(new THREE.Vector2());
     const orbSize = Math.min(120, Math.max(80, Math.round(Math.min(viewportSize.x, viewportSize.y) * 0.18)));
@@ -3205,7 +3280,7 @@ renderer.setAnimationLoop(() => {
     loadingScreen.ready();
     ui.showNavigationTip(Boolean(doorControls?.count));
   }
-});
+}
 
 // Release hotspot DOM and animation bindings during Vite hot replacement.
 if (import.meta.hot) import.meta.hot.dispose(() => {
@@ -3218,6 +3293,7 @@ if (import.meta.hot) import.meta.hot.dispose(() => {
   overviewTitle.geometry.dispose();
   overviewTitle.material.dispose();
   loadingScreen.dispose();
+  performanceOverlay?.dispose();
   if (reflectionOrbVisibilityHandler) {
     window.removeEventListener("porsche-admin-visibility", reflectionOrbVisibilityHandler);
   }

@@ -1482,6 +1482,7 @@ html[data-theme="dark"] .view-scroll-button {
 
 #viewer {
   container: viewer / inline-size;
+  --scene-button-gap: 3px;
 }
 
 @container viewer (min-width: 270px) {
@@ -1519,7 +1520,7 @@ html[data-theme="dark"] .view-scroll-button {
   .scene-settings .background-options,
   .scene-settings .time-options {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 3px;
+    gap: var(--scene-button-gap);
   }
   .scene-settings .background-tile {
     width: var(--scene-control-height);
@@ -1787,22 +1788,21 @@ html[data-theme="dark"] .fullscreen-options-content :is(.wheel-card, .seat-card)
   left: var(--panel-left);
   bottom: calc(var(--fullscreen-bottom) + var(--view-lift, 0px));
   z-index: 5;
-  --view-gap: 4px;
   --view-count: 3;
   /* Account for the 3px inset on each side of a 2:1 preview. */
   --thumb-width: calc(2 * var(--scene-control-height) - 6px);
   --view-arrow-width: max(28px, calc(var(--scene-control-height) * .7));
   grid-template-columns: var(--view-arrow-width) minmax(0, auto) var(--view-arrow-width);
   grid-template-rows: var(--scene-control-height);
-  gap: var(--view-gap);
+  gap: var(--scene-button-gap);
   margin: 0;
   width: max-content;
   max-width: calc(100% - var(--panel-left) - var(--fullscreen-right));
 }
 .fullscreen-views-open #views {
-  width: calc(var(--view-count) * (var(--thumb-width) + var(--view-gap)) - var(--view-gap));
+  width: calc(var(--view-count) * (var(--thumb-width) + var(--scene-button-gap)) - var(--scene-button-gap));
   height: 100%;
-  gap: var(--view-gap);
+  gap: var(--scene-button-gap);
   padding: 0;
   border: 0;
   border-radius: 0;
@@ -1921,9 +1921,6 @@ html[data-theme="dark"] .fullscreen-options-content :is(.wheel-card, .seat-card)
     }
     #viewer:is(:fullscreen, .viewer-expanded) .scene-settings .time-options button {
       font-size: clamp(11px, .68cqw, 17px);
-    }
-    .fullscreen-views-open > .view-navigation {
-      --view-gap: clamp(4px, .35cqw, 9px);
     }
   }
 }

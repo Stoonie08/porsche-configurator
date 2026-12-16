@@ -56,3 +56,7 @@
 /* Prepare an opacity compositing layer while the model initializes. */
 .porsche-loading-screen { will-change: opacity; }
 .porsche-loading-screen.is-complete .porsche-loading-pulse span { animation-play-state: paused; }
+
+@media (pointer: coarse) and (prefers-reduced-motion: no-preference) {
+  .porsche-loading-screen { transition-duration: 300ms; }
+}
