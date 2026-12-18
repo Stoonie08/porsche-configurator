@@ -11,6 +11,32 @@ async function getPngDimensions(download) {
   };
 }
 
+test("desktop capture controls remain clickable in and out of fullscreen", async ({ page }) => {
+  // Exercise native fullscreen and hit testing without rendering the 3D model.
+  await page.route("**/porsche-configurator/", route => route.fulfill({
+    contentType: "text/html",
+    body: `<div id="app"></div><script type="module">
+      import { createUI } from "./src/ui.js";
+      import { createStillExportController } from "./src/still_export.js";
+      createUI().ready(true);
+      createStillExportController({ viewer: document.querySelector("#viewer") });
+    </script>`,
+  }));
+  await page.goto("/porsche-configurator/");
+  const fullscreen = page.locator("#viewer-fullscreen");
+  const camera = page.getByRole("button", { name: "High quality render" });
+  const capture = page.getByRole("button", { name: "Capture", exact: true });
+  await fullscreen.click();
+  await expect(page.locator("#viewer:fullscreen")).toHaveCount(1);
+  await camera.click();
+  await capture.click({ trial: true, timeout: 5000 });
+  await fullscreen.click();
+  await expect(page.locator("#viewer:fullscreen")).toHaveCount(0);
+  await capture.click({ trial: true });
+  await camera.click();
+  await expect(capture).toBeHidden();
+});
+
 test("paint and camera selection export matching standard and transparent PNGs", async ({ page }) => {
   await page.goto("/porsche-configurator/");
   const chalkSwatch = page.locator('.swatch[aria-label="Chalk"]');

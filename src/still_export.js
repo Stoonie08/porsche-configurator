@@ -106,7 +106,8 @@ export function createStillExportController({
     <button id="still-export" style="display:block;width:100%;padding:10px;border:1px solid rgba(255,255,255,.25);border-radius:12px;background:#202528;color:#fff;font:600 14px system-ui;cursor:pointer">Capture</button>
     <div id="still-status" role="status" style="display:none;margin-top:8px;line-height:1.35;font-size:11px;overflow-wrap:anywhere" aria-live="polite"></div>
   `;
-  document.body.append(stillPanel);
+  // Native fullscreen only shows the viewer and its descendants.
+  viewer.append(stillPanel);
 
   function positionStillPanel() {
     if (stillPanel.style.display === "none") return;
